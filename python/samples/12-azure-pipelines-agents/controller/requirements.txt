@@ -1,0 +1,4 @@
+azure-containerapps-sandbox==1.0.0b2
+azure-identity>=1.25,<2
+azure-storage-blob>=12.25,<13
+requests>=2.32,<3

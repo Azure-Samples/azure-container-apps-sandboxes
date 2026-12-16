@@ -1,0 +1,498 @@
+# 12-azure-pipelines-agents: One fresh sandbox per Azure Pipelines job
+
+A self-hosted Azure DevOps agent pool where **every pipeline job runs on
+its own new sandbox**. The native Linux Azure Pipelines agent registers,
+runs exactly one job (`run.sh --once`), then the sandbox is deleted and
+the agent deregistered. A Durable Functions controller scales workers
+from zero up to a hard cap and back to zero.
+
+Pipelines keep everything native: YAML tasks, checkout, live logs, test
+results, `Cache@2`, output variables and artifacts. Only the job's
+`pool:` changes.
+
+[`06-developer-workflows`](../06-developer-workflows) shows a sandbox as
+the runtime a CI orchestrator dispatches test runs to. This scenario is
+the opposite integration: the sandbox *is* the Azure Pipelines agent, so
+existing pipelines move over without rewriting any steps.
+
+> **Preview and undocumented pieces.** The sandbox group is deployed with
+> ARM API `2026-02-01-preview`, the controller uses the prerelease Python
+> SDK `azure-containerapps-sandbox==1.0.0b2`, and queue discovery uses an
+> **undocumented** Azure DevOps endpoint (the same one the KEDA Azure
+> Pipelines scaler uses). Review them, and the security notes below,
+> before production use.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    classDef sandbox fill:#e8f1ff,stroke:#3b6fd6,color:#0b2c6b
+    classDef host    fill:#fff7e6,stroke:#c89400,color:#5a3d00
+    classDef ado     fill:#eafaf0,stroke:#2e8b57,color:#0f3d24
+
+    jobs(["Pipeline jobs<br/>pool: ACA-Sandboxes"]):::ado
+    pool[["Agent pool ACA-Sandboxes<br/>offline placeholder + workers"]]:::ado
+    ctl(["Controller<br/>Durable Functions (.NET isolated)<br/>+ Python reconciler"]):::host
+    kv[("Key Vault<br/>2 PATs")]:::host
+    st[("Storage<br/>durable state + lease")]:::host
+    w1(["worker sandbox 1<br/>run.sh --once"]):::sandbox
+    w2(["worker sandbox 2<br/>run.sh --once"]):::sandbox
+    w3(["worker sandbox N<br/>run.sh --once"]):::sandbox
+
+    jobs --> pool
+    ctl -- "queue + agents REST (PAT)" --> pool
+    ctl --- kv
+    ctl --- st
+    ctl -- "create / exec / delete (managed identity)" --> w1
+    ctl --> w2
+    ctl --> w3
+    w1 -- "one job" --> pool
+    w2 -- "one job" --> pool
+    w3 -- "one job" --> pool
+```
+
+## How a job unfolds
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Pipeline run
+    participant A as Azure DevOps pool
+    participant C as Controller
+    participant S as Sandbox group
+    participant W as Worker sandbox
+
+    P->>A: queue job (pool: ACA-Sandboxes)
+    C->>A: GET jobrequests (pending, not received)
+    C->>A: GET agents (assigned + last completed request)
+    C->>S: begin_create_sandbox(disk_id, labels)
+    S-->>W: ready
+    C->>W: set lifecycle + deny-default egress policy
+    C->>W: exec azp-register (registration PAT on stdin only)
+    C->>W: exec azp-listen, detached (run.sh --once as non-root azp)
+    A->>W: assign job
+    W-->>A: native logs, tests, artifacts
+    W-->>W: run.sh exits after one job
+    C->>A: disable agent
+    C->>S: delete sandbox
+    C->>A: remove agent registration
+```
+
+A singleton orchestration runs one reconciliation, waits 15 seconds and
+repeats (about one pass every 25 seconds when idle). The reconciler counts
+unreceived, unfinished job requests and creates
+`min(pending - available, max - existing)` workers. Every existing
+sandbox, including those draining or being deleted, counts against the
+cap. Workers are named `<prefix>-<epoch>-<8hex>` (default prefix
+`aca-azp`) and labelled `controller`, `agent`, `created`, `role`. The
+controller only touches resources that carry its own labels and name
+prefix.
+
+An offline placeholder agent (`<prefix>-placeholder`) is registered once
+and its sandbox deleted, so Azure DevOps keeps queuing jobs for the pool
+while no worker exists.
+
+| Operation | Identity |
+| --- | --- |
+| Sandbox data plane | Function App system-assigned managed identity (Container Apps SandboxGroup Data Owner) |
+| Key Vault references | Function App identity (Key Vault Secrets User) |
+| Pull controller image | Function App identity (AcrPull) |
+| Import agent disk image | Sandbox group system-assigned identity (AcrPull) |
+| Queue/agent management | `ado-controller-pat` (Agent Pools: Read & manage), never sent to a sandbox |
+| Agent registration | `ado-agent-registration-pat`, sent on exec stdin only, removed before the listener starts |
+| Pipeline job | Native agent listener and job credentials |
+
+No Azure identity is attached to job sandboxes. The listener and job run
+as the non-root `azp` user without sudo. Azure DevOps authentication is
+independent of Azure: the Azure DevOps organization can be in a
+different Entra tenant from the Azure subscription.
+
+## What's in the box
+
+```
+12-azure-pipelines-agents/
+├── README.md                this file
+├── agent/                   worker disk image (built in ACR, imported as a sandbox disk image)
+│   ├── Dockerfile           Ubuntu 24.04, .NET 10 SDK, Node 24, PowerShell, Git, pinned agent + SHA-256
+│   ├── register.sh          one-shot registration as non-root azp; PAT read from stdin
+│   └── listen.sh            single-use guard; run.sh --once as azp
+├── controller/              Azure Functions custom container
+│   ├── Controller.csproj    .NET 10 isolated worker + Durable Functions
+│   ├── Program.cs
+│   ├── Functions.cs         timer -> singleton orchestration -> ReconcilePool activity
+│   ├── host.json            task hub, concurrency, no input/output tracing
+│   ├── Dockerfile           Functions image + Python 3.13 venv (uv)
+│   ├── requirements.txt
+│   ├── reconcile.py         queue + agent + sandbox reconciliation
+│   ├── policy.py            pure scheduling and retirement decisions
+│   └── ado_auth.py          PAT (default) or same-tenant managed identity
+├── infra/
+│   ├── deploy.ps1           primary, re-runnable deployment (Windows PowerShell)
+│   ├── deploy.sh            Bash alternative for a first deployment (no re-run checks)
+│   ├── sandbox-group.bicep  sandbox group with system identity and hard count cap
+│   └── alerts.ps1           Azure Monitor log alerts + PAT expiry check
+└── tests/                   offline unit tests (no Azure, fake data)
+```
+
+## Prerequisites
+
+| Requirement | Why |
+| --- | --- |
+| Azure subscription, `az login` | create resources and role assignments |
+| Windows PowerShell 5.1+ | `infra/deploy.ps1` and `infra/alerts.ps1` |
+| Azure DevOps organization, pool Administrator | create the pool and the two PATs |
+| A free Azure DevOps **self-hosted parallel job** per concurrent worker | sandboxes add compute, not licensed parallelism |
+| A [sandbox region](https://sandboxes.azure.com/docs/sandboxes/regions) | default `swedencentral` |
+
+No Docker or WSL is needed; ACR Tasks build both images remotely.
+
+## Deploy (Windows PowerShell)
+
+Run the commands from this sample's directory.
+
+1. **Azure DevOps pool.** Create an organization-level self-hosted pool
+   (default name `ACA-Sandboxes`) that contains no other agents. Grant
+   only the intended pipelines access. Copy the numeric
+   **organization-level** pool ID from its URL.
+2. **PATs.** Using a dedicated account with Administrator on **only**
+   this pool, create two organization-scoped PATs with the scope
+   *Agent Pools (Read & manage)* and the shortest practical expiry. Do
+   not put token values in source, shell history, logs or YAML.
+3. **Infrastructure.**
+
+   ```powershell
+   az account set --subscription "<subscription-id>"
+   $env:SUFFIX = "<5-10 lowercase letters/digits>"   # makes resource names unique
+   $env:ADO_ORG_URL = "https://dev.azure.com/<your-org>"
+   $env:ADO_POOL_ID = "<org-level-pool-id>"
+   $env:LOCATION = "swedencentral"
+   $env:RG = "rg-aca-build-agents"
+   $env:SBG = "sbg-ado-agents"
+   # Optional: $env:ADO_POOL_NAME (ACA-Sandboxes), $env:CONTROLLER_PREFIX (aca-azp),
+   #           $env:MAX_SANDBOXES (3), $env:TAG (v2)
+
+   $tokens = $null; $errors = $null
+   [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\infra\deploy.ps1).Path, [ref]$tokens, [ref]$errors) | Out-Null
+   if ($errors) { $errors; throw "PowerShell syntax validation failed." }
+   .\infra\deploy.ps1
+   ```
+
+   The script creates or reuses the resource group, sandbox group (hard
+   count cap `MAX_SANDBOXES`), ACR (`acaado<suffix>`), Storage, Key
+   Vault (`kv-acaado-<suffix>`, Azure RBAC), a Linux EP1 plan and the
+   Function App (`func-acaado-<suffix>`). It builds both images and
+   assigns roles, then leaves the Function App **stopped**.
+
+   It can be re-run after a partial failure with the same variables:
+   - Existing resources are validated (location, Key Vault RBAC mode,
+     Linux EP1 plan) and reused, never recreated.
+   - An image tag that already exists in ACR is not rebuilt. Set
+     `$env:TAG = "v3"` (and so on) to publish a new build.
+   - Role assignments are created only when missing.
+   - App settings are merged, so `SANDBOX_DISK_ID` survives.
+   - A **running** controller is not touched unless
+     `$env:ALLOW_CONTROLLER_STOP = "1"` is set, after draining live jobs.
+
+   Keep `CONTROLLER_PREFIX` stable for a deployment: workers and the
+   placeholder registered under an old prefix are not cleaned up after
+   it changes.
+4. **Secrets.** Create `ado-controller-pat` and
+   `ado-agent-registration-pat` in `kv-acaado-<suffix>` (the operator may
+   need Key Vault Secrets Officer). Set each secret's expiry date to the
+   PAT's expiry, so `infra/alerts.ps1` can report it:
+
+   ```powershell
+   foreach ($n in 'ado-controller-pat','ado-agent-registration-pat') {
+     $s = Read-Host "PAT for $n" -AsSecureString
+     $f = New-TemporaryFile
+     try {
+       [IO.File]::WriteAllText($f, [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)))
+       az keyvault secret set --vault-name "kv-acaado-$($env:SUFFIX)" -n $n --file $f --expires "<yyyy-mm-ddT00:00:00Z>" -o none
+     } finally { Remove-Item $f -Force }
+   }
+   ```
+
+5. **Disk image.** In <https://sandboxes.azure.com>, open the sandbox
+   group, go to **Disk images**, then **Create**. Use
+   `acaado<suffix>.azurecr.io/azp-agent:<tag>` with the sandbox group's
+   system-assigned identity, wait for **Ready**, and copy the disk image
+   ID. It is a reusable image, not a running sandbox.
+6. **Start the controller.**
+
+   ```powershell
+   $RG = $env:RG; $App = "func-acaado-$($env:SUFFIX)"
+   az functionapp config appsettings set -g $RG -n $App --settings "SANDBOX_DISK_ID=<disk-image-id>" -o none
+   az functionapp start -g $RG -n $App
+   ```
+
+   Within a minute the offline `<prefix>-placeholder` agent appears in
+   the pool and the sandbox group holds zero workers. If Key Vault
+   references fail, check **Configuration > Key Vault references** on the
+   Function App; RBAC propagation can take minutes.
+7. **Alerts.** See [Monitoring and alerts](#monitoring-and-alerts).
+8. **Pipelines.** In each build job, replace only the hosted image
+   selection. Parallel jobs each get their own sandbox:
+
+   ```yaml
+   jobs:
+     - job: Build
+       pool:
+         name: ACA-Sandboxes
+       timeoutInMinutes: 60
+       steps:
+         - script: dotnet --info
+     - job: Test
+       pool:
+         name: ACA-Sandboxes
+       timeoutInMinutes: 60
+       steps:
+         - script: node --version
+   ```
+
+   Keep deployment jobs on their existing trusted pool.
+
+## Measured results
+
+Reference deployment in Sweden Central, `MAX_SANDBOXES=3`, `4000m` CPU /
+`8192Mi` per sandbox. Each pipeline run had three parallel jobs (version
+calculation with GitVersion, a .NET build and test, an Angular
+lint/build/test). Measured from controller telemetry on 2026-12-16,
+08:56-14:31 UTC:
+
+| Metric | Result |
+| --- | --- |
+| Workers created / removed | 87 / 87 (one per job; no sandbox reused) |
+| Peak concurrent sandboxes | 3, with up to 6 jobs queued; extra jobs waited for a free slot |
+| Reconciliation failures | 0 |
+| Worker lifetime (provisioned to registration removed), includes the job | min 1.7, median 4.2, p90 5.1, max 6.0 min |
+| Retirement (agent disabled to registration removed) | median 1.0, p90 1.35 min |
+| Provisioning cost per reconciliation pass | about 20 s added to the pass (idle pass interval median 26 s; a pass that creates 1-3 workers, 45 s); workers in one pass are created in parallel |
+| Return to idle | zero worker sandboxes, placeholder only |
+
+A queued job therefore starts within roughly one reconciliation pass plus
+about 20 s of provisioning when a slot is free. When all slots are busy,
+it also waits for a finished worker's retirement (about a minute).
+Pipeline run time depends on your jobs; compare it against your current
+Microsoft-hosted or Managed DevOps Pools baseline on the same pipeline.
+
+## Updating the agent image
+
+Images and disk images are immutable; publish a new tag for every change.
+
+```powershell
+Push-Location .\agent
+try { az acr build -r "acaado$($env:SUFFIX)" -t azp-agent:v3 -f Dockerfile . } finally { Pop-Location }
+```
+
+Import `acaado<suffix>.azurecr.io/azp-agent:v3` as a new disk image
+(step 5 above), wait for **Ready**, then point the controller at it:
+
+```powershell
+az functionapp config appsettings set -g $env:RG -n "func-acaado-$($env:SUFFIX)" --settings "SANDBOX_DISK_ID=<new-disk-image-id>" -o none
+```
+
+The settings change restarts the Function App. Make the change while no
+jobs are running: a restart pauses provisioning and cleanup for about a
+minute. Running workers keep their old image; new workers use the new
+disk. Keep the previous disk image until the new one has passed a
+pipeline run; rolling back is the same command with the old ID.
+
+The controller image is updated the same way: run `deploy.ps1` with a
+new `$env:TAG` and `$env:ALLOW_CONTROLLER_STOP = "1"` after draining.
+
+## Monitoring and alerts
+
+The controller writes one sanitized JSON event per action to Application
+Insights `traces`: `pool-state`, `agent-provisioned`, `agent-draining`,
+`sandbox-delete-requested`, `agent-removed`, `queue-unavailable`,
+`bootstrap-incomplete`, `reconcile-error`. Successful passes are logged
+as `Pool reconciliation: ...` and failed passes as
+`Reconciliation failed: ...`.
+
+`infra/alerts.ps1` creates an action group (email) and three log alert
+rules on the Function App's Application Insights. Enable Application
+Insights on the Function App first; `deploy.ps1` does not create it.
+
+| Rule | Fires when |
+| --- | --- |
+| `alert-acaado-<suffix>-heartbeat` (Sev 1) | no successful reconciliation in 15 minutes: controller stopped or crashed, Key Vault reference broken, controller PAT expired or revoked |
+| `alert-acaado-<suffix>-errors` (Sev 2) | 3+ failed reconciliations or queue-API failures in 15 minutes, for example an expired registration PAT (`bootstrap-incomplete`) |
+| `alert-acaado-<suffix>-worker-lifetime` (Sev 2) | a worker provisioned more than 80 minutes ago has not been removed: the 75-minute hard cutoff or cleanup failed (orphan or stuck sandbox) |
+
+```powershell
+$env:ALERT_EMAIL = "<ops-mailbox>"   # or $env:ALERT_ACTION_GROUP_ID = "<existing action group resource id>"
+.\infra\alerts.ps1
+```
+
+The script is safe to re-run. An existing action group is reused
+unchanged, and the rules are updated in place. Each log alert rule has a
+small monthly Azure Monitor charge.
+
+The script also reads the **expiry metadata** (never the values) of both
+Key Vault secrets and warns when an expiry date is missing or within 30
+days. Azure Monitor cannot see Azure DevOps PAT expiry directly; Azure
+DevOps also emails the PAT owner before expiry.
+
+**PAT rotation:**
+
+1. Create a new PAT with the same scope.
+2. Update the Key Vault secret with the new value and its new `--expires` date.
+3. Restart the Function App while idle, so the Key Vault references resolve the new version.
+4. Confirm a successful `pool-state` pass, then revoke the old PAT.
+
+## Rollback
+
+To move pipelines back, revert the job `pool:` to the previous
+Microsoft-hosted or self-hosted selection (for example
+`vmImage: ubuntu-latest`). Queued jobs then no longer target the pool,
+and the controller returns it to zero workers on its own.
+
+To pause the pool itself, wait until no job is running and then stop the
+controller:
+
+```powershell
+az functionapp stop -g $env:RG -n "func-acaado-$($env:SUFFIX)"
+```
+
+While it is stopped, jobs that target the pool stay queued, and finished
+workers are not cleaned up. Do not stop it while workers are running.
+
+## Networking and trust
+
+`EGRESS_MODE=allowlist` (default) applies a deny-by-default egress policy
+with one allow rule per host in `EGRESS_HOSTS`, before agent
+registration. The baseline list covers Azure DevOps, public NuGet/npm and
+tool installers. Add exactly the hosts you need for private feeds, test
+dependencies and artifact locations.
+
+The policy uses `trafficInspection: Full`. The sandbox egress proxy
+terminates and re-signs HTTPS, and its CA is in the image's system trust
+store:
+
+- OpenSSL-based tools (.NET, git, curl) trust it directly.
+- Node.js, which runs pipeline task handlers and npm, only trusts its
+  bundled CAs. `agent/listen.sh` therefore starts the listener with
+  `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`
+  pointing at the system bundle. Without them, tasks such as
+  `UseDotNet@2` and `UseNode@1` fail with
+  `unable to get local issuer certificate`.
+
+An HTTP host allowlist does not by itself restrict every transport;
+verify TCP/UDP/TDS behaviour separately. `EGRESS_MODE=trusted-open`
+skips the policy. Use it only for explicitly trusted workloads, record
+that decision, and do not treat it as isolation for hostile PRs.
+
+The image has no Chromium, Docker or container engine. Browser tests and
+Testcontainers need separately validated support. `Cache@2` uses the
+Azure DevOps remote cache; nothing persists on worker disks.
+
+Job code runs as the same UID as the agent and can read that agent's own
+native credentials. MicroVM isolation alone does not make arbitrary
+malicious PRs safe:
+
+- Use repository-scoped job authorization.
+- Limit service connections and pool permissions.
+- Keep deployment credentials out of PR jobs.
+- Use separate pools for separate trust boundaries.
+
+## Scheduling and cleanup
+
+- **Queue.** Pending work comes from
+  `GET /_apis/distributedtask/pools/{poolId}/jobrequests?completedRequestCount=0`
+  (undocumented, as used by KEDA). Agents are listed with their assigned
+  and last completed request.
+- **Licensing.** Azure DevOps still enforces the organization's
+  self-hosted parallel-job entitlement. A single homogeneous pool is
+  assumed, and the placeholder must match worker capabilities.
+- **Retirement.** A finished or idle worker is disabled first. A later
+  pass deletes its sandbox once the agent is not busy, and a pass after
+  that removes the registration once the sandbox has disappeared. The
+  sandbox counts against the cap until then. The listener is never
+  restarted, so a sandbox never runs a second job.
+- **Failures.** A failed bootstrap is retired after `IDLE_SECONDS`
+  (300). The hard lifetime (`MAX_LIFETIME_SECONDS`, 75 min) is an
+  emergency cutoff even for a stuck job; Azure DevOps reports a lost
+  agent. Set pipeline job timeouts below it (60 min).
+- **Sandbox lifecycle.** Auto-suspend is disabled for workers, because
+  listener traffic may not count as activity. Stopped sandboxes
+  auto-delete.
+- **Serialization.** A renewable blob lease serializes reconciliations
+  across duplicate activity deliveries. The sandbox group's hard count
+  limit is a second guard against exceeding the cap.
+- **Outages.** If the Azure DevOps API is unavailable, cleanup of
+  sandboxes still proceeds but no new workers are created. A controller
+  or platform outage delays cleanup until recovery, and the heartbeat
+  alert reports it. A separately hosted cleanup watchdog is not part of
+  this sample.
+
+## Cost
+
+Workers scale to zero, but the deployment does not cost zero while idle:
+
+- The EP1 Functions plan bills its minimum instance continuously.
+- Storage, ACR (Basic), Key Vault operations, Application Insights
+  ingestion and alert rules add smaller charges.
+- Sandbox execution is billed per sandbox while it runs, which was a few
+  minutes per job in the measured pipeline.
+
+## Tests and validation
+
+Offline unit tests (no Azure, fake data). From this sample's directory:
+
+```bash
+uv run --no-project --python 3.13 --with-requirements controller/requirements.txt python -m unittest discover -s tests -v
+```
+
+`tests/test_egress.py` validates the egress policy against the real SDK
+models and is skipped when the SDK is not installed. Other checks:
+
+```bash
+dotnet build controller/Controller.csproj -c Release
+bash -n agent/register.sh agent/listen.sh infra/deploy.sh
+```
+
+Validated live in the reference deployment:
+
+- Resumable deployment and both image builds.
+- Disk image import, Key Vault references and placeholder bootstrap.
+- Scale from zero, the three-worker cap under backlog, one job per
+  sandbox, retirement and return to idle.
+
+Not yet validated; check before broad rollout:
+
+- Cancellation mid-job, controller restart during running jobs, and boot
+  failures under load.
+- Lease loss and long Azure DevOps API outages.
+- That the registration PAT is absent from the job environment and logs,
+  tested from inside a job.
+- Non-HTTP egress.
+- `infra/deploy.sh` (the PowerShell script is the validated path).
+
+The SDK and APIs are preview or undocumented and may change. Pin
+versions and re-run the checks after upgrades.
+
+## Tear down
+
+Drain jobs and stop the controller first, then delete the resource group.
+Also delete the pool's agent registrations (including the placeholder)
+in Azure DevOps and revoke both PATs.
+
+```powershell
+az functionapp stop -g $env:RG -n "func-acaado-$($env:SUFFIX)"
+az group delete -n $env:RG
+```
+
+Key Vault soft delete keeps `kv-acaado-<suffix>` recoverable for its
+retention period, so the same name cannot be reused until it is purged.
+
+## References
+
+- Disk images: <https://sandboxes.azure.com/docs/sandboxes/disk-images>
+- Lifecycle: <https://sandboxes.azure.com/docs/sandboxes/sandbox/lifecycle>
+- Egress: <https://sandboxes.azure.com/docs/sandboxes/sandbox/egress>
+- Python SDK: <https://pypi.org/project/azure-containerapps-sandbox/1.0.0b2/>
+- Linux agent: <https://learn.microsoft.com/azure/devops/pipelines/agents/linux-agent>
+- KEDA Azure Pipelines scaler: <https://keda.sh/docs/2.22/scalers/azure-pipelines/>
+- PATs: <https://learn.microsoft.com/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate>
+- Durable Functions .NET isolated: <https://learn.microsoft.com/azure/durable-task/durable-functions/durable-functions-dotnet-isolated-overview>
+- ACA Jobs agent pattern (alternative): <https://learn.microsoft.com/azure/container-apps/tutorial-ci-cd-runners-jobs>
