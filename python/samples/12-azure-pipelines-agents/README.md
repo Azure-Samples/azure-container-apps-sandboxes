@@ -544,8 +544,8 @@ retention period, so the same name cannot be reused until it is purged.
 - Lifecycle: <https://sandboxes.azure.com/docs/sandboxes/sandbox/lifecycle>
 - Egress: <https://sandboxes.azure.com/docs/sandboxes/sandbox/egress>
 - Python SDK: <https://pypi.org/project/azure-containerapps-sandbox/1.0.0b2/>
-- Linux agent: <https://learn.microsoft.com/azure/devops/pipelines/agents/linux-agent>
+- Linux agent: <https://learn.microsoft.com/azure/devops/pipelines/agents/linux-agent?wt.mc_id=MVP_395548>
 - KEDA Azure Pipelines scaler: <https://keda.sh/docs/2.22/scalers/azure-pipelines/>
-- PATs: <https://learn.microsoft.com/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate>
-- Durable Functions .NET isolated: <https://learn.microsoft.com/azure/durable-task/durable-functions/durable-functions-dotnet-isolated-overview>
-- ACA Jobs agent pattern (alternative): <https://learn.microsoft.com/azure/container-apps/tutorial-ci-cd-runners-jobs>
+- PATs: <https://learn.microsoft.com/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?wt.mc_id=MVP_395548>
+- Durable Functions .NET isolated: <https://learn.microsoft.com/azure/durable-task/durable-functions/durable-functions-dotnet-isolated-overview?wt.mc_id=MVP_395548>
+- ACA Jobs agent pattern (alternative): <https://learn.microsoft.com/azure/container-apps/tutorial-ci-cd-runners-jobs?wt.mc_id=MVP_395548>
