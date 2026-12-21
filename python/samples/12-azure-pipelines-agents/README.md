@@ -90,20 +90,45 @@ sequenceDiagram
     participant S as Sandbox group
     participant W as Worker sandbox
 
-    P->>A: queue job (pool: ACA-Sandboxes)
-    C->>A: GET jobrequests (pending, not received)
-    C->>A: GET agents (assigned + last completed request)
-    C->>S: begin_create_sandbox(disk_id, labels)
-    S-->>W: ready
-    C->>W: set lifecycle + deny-default egress policy
+    rect rgba(128, 128, 128, 0.10)
+    Note over P,A: 1. Queue
+    P->>A: Queue job (pool: ACA-Sandboxes)
+    Note over A: Only the offline placeholder exists,<br/>so the job waits in the queue
+    end
+
+    rect rgba(59, 111, 214, 0.14)
+    Note over C,W: 2. Provision: about one pass (25 s) + 20 s
+    C->>C: Acquire blob lease
+    C->>A: GET jobrequests, GET agents
+    Note over C: pending=1, available=0, existing=0<br/>create = min(1 - 0, MAX - 0) = 1
+    C->>S: Create sandbox from disk image,<br/>with ownership labels
+    S-->>W: Boot a fresh microVM
+    activate W
+    C->>W: Set lifecycle + deny-default egress policy
     C->>W: exec azp-register (registration PAT on stdin only)
-    C->>W: exec azp-listen, detached (run.sh --once as non-root azp)
-    A->>W: assign job
-    W-->>A: native logs, tests, artifacts
-    W-->>W: run.sh exits after one job
-    C->>A: disable agent
-    C->>S: delete sandbox
-    C->>A: remove agent registration
+    W->>A: config.sh registers the agent (user azp)
+    Note over W: PAT and registration logs deleted
+    C->>W: exec azp-listen, detached
+    end
+
+    rect rgba(46, 139, 87, 0.14)
+    Note over A,W: 3. Run exactly one job
+    W->>A: run.sh --once: listener online
+    A->>W: Assign job
+    W->>A: Checkout, tasks, live logs, test results,<br/>artifacts, Cache@2, output variables
+    W->>A: Job finished, run.sh exits, agent offline
+    end
+
+    rect rgba(200, 148, 0, 0.14)
+    Note over C,W: 4. Retire: about 1 min, nothing survives the job
+    C->>A: Pass N: disable agent
+    C->>S: Pass N+1: delete sandbox
+    S--xW: Sandbox destroyed
+    deactivate W
+    C->>A: Pass N+2: remove agent registration
+    end
+
+    Note over P,W: Pool back at zero workers (placeholder only). The next job gets a new sandbox.
 ```
 
 A singleton orchestration runs one reconciliation, waits 15 seconds and
