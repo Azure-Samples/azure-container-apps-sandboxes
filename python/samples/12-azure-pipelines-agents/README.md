@@ -15,6 +15,34 @@ the runtime a CI orchestrator dispatches test runs to. This scenario is
 the opposite integration: the sandbox *is* the Azure Pipelines agent, so
 existing pipelines move over without rewriting any steps.
 
+## The problem: spikes in build agent demand
+
+Build demand is spiky. A burst of pull requests, a merge wave or a
+release queues many jobs at once, then the pool sits idle for hours. A
+fixed pool of self-hosted agents forces a trade-off: size it for the
+peak and pay for idle VMs, or size it for the average and let jobs queue
+at every spike. Long-lived agents also carry state from one job to the
+next (workspace leftovers, installed tools, stray processes, cached
+credentials), so one build can affect the next one.
+
+ACA Sandboxes remove that trade-off:
+
+- **Speed.** A sandbox boots fast enough to create a worker *per queued
+  job*, on demand. In the reference deployment a queued job got a fresh
+  agent within about one reconciliation pass (about 25 s) plus about 20 s
+  of provisioning, and the pool returned to zero workers after the spike.
+  Nothing has to be pre-provisioned for the peak.
+- **Isolation.** Every job runs in its own new sandbox from an immutable
+  disk image, and the sandbox is deleted after that one job. No state
+  carries over between jobs, and no sandbox is ever reused (87 jobs,
+  87 workers in the measured run).
+
+The peak is bounded by `MAX_SANDBOXES` and by your Azure DevOps
+self-hosted parallel jobs: sandboxes add compute on demand, not
+licensed parallelism. Jobs beyond the cap queue and start as soon as a
+worker retires (in the measured run, up to 6 jobs queued against a cap
+of 3 were all absorbed).
+
 > **Preview and undocumented pieces.** The sandbox group is deployed with
 > ARM API `2026-02-01-preview`, the controller uses the prerelease Python
 > SDK `azure-containerapps-sandbox==1.0.0b2`, and queue discovery uses an
