@@ -15,6 +15,7 @@ from test_egress import SDK_INSTALLED
 if SDK_INSTALLED:
     import reconcile
     from azure.containerapps.sandbox import SandboxGroupClient
+    from azure.containerapps.sandbox.models import EgressDecisions, IdentitySetting
     from azure.core.credentials import AccessToken
     from azure.core.exceptions import HttpResponseError
     from policy import LeaseLost
@@ -191,12 +192,24 @@ class ReconcileTests(unittest.TestCase):
                          [hidden, NS(identity='/some/uami', lifecycle='All')]):
             self.assertFalse(reconcile.identity_hidden(NS(identity_settings=settings)))
 
+    def test_identity_hidden_with_sdk_models(self):
+        def check(*settings):
+            return reconcile.identity_hidden(NS(identity_settings=[IdentitySetting(s) for s in settings]))
+        self.assertTrue(check({'identity': 'system', 'lifecycle': 'None'}))
+        self.assertTrue(check({'identity': 'system', 'lifecycle': 'none'}))
+        self.assertFalse(check({'identity': 'system'}))
+        self.assertFalse(check({'identity': 'system', 'lifecycle': None}))
+        self.assertFalse(check({'identity': 'system', 'lifecycle': 'None'}, {'identity': 'other'}))
+
 
 @unittest.skipUnless(SDK_INSTALLED, 'azure-containerapps-sandbox not installed')
 class EgressEnforcementTests(unittest.TestCase):
     def run_probe(self, answers, hosts='dev.azure.com', timeout=5, denied=('example.com',)):
         sandbox = Mock()
-        sandbox.get_egress_decisions.return_value.http.denied = [NS(host=h) for h in denied]
+        # The pinned SDK's own model, so a renamed attribute fails here and not in a deployment.
+        sandbox.get_egress_decisions.return_value = EgressDecisions({
+            'http': {'allowed': [], 'denied': [{'timestamp': '2026-01-01T00:00:00Z', 'host': h} for h in denied]},
+            'lastUpdated': '2026-01-01T00:00:00Z'})
         sandbox.exec.side_effect = [NS(stdout=a) for a in answers]
         reconcile.wait_for_egress_enforcement(sandbox, hosts, timeout=timeout, interval=0)
         return sandbox.exec.call_count

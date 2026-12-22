@@ -113,9 +113,14 @@ def wait_for_egress_enforcement(sandbox, hosts_csv, timeout=60, interval=1):
 
 def identity_hidden(sandbox):
     """True only when the service confirms that no group identity is served to the sandbox."""
-    settings = {str(s.identity).lower(): str(getattr(s.lifecycle, 'value', s.lifecycle)).lower()
-                for s in sandbox.identity_settings or []}
-    return settings.get('system') == 'none' and set(settings.values()) == {'none'}
+    def hidden(setting):
+        # A missing lifecycle is Python None, not the service's explicit 'None'; never accept it.
+        value = getattr(setting.lifecycle, 'value', setting.lifecycle)
+        return isinstance(value, str) and value.lower() == 'none'
+
+    settings = sandbox.identity_settings or []
+    return (any(str(s.identity).lower() == 'system' for s in settings)
+            and all(hidden(s) for s in settings))
 
 
 def start_deadline(seconds=PASS_DEADLINE_SECONDS):
