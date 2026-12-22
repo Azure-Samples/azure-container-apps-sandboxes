@@ -16,14 +16,14 @@ from contextlib import contextmanager
 import requests
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import ContainerClient
-from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, HttpResponseError
+from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError, HttpResponseError
 from azure.containerapps.sandbox import (SandboxGroupClient, endpoint_for_region,
     AutoSuspendPolicy, AutoDeletePolicy, LifecyclePolicy, EgressPolicy,
     EgressRule, EgressRuleMatch, EgressRuleAction)
 from azure.containerapps.sandbox.models import (CreateSandboxContent, IdentitySetting,
     IdentitySettingLifecycle)
 from ado_auth import ado_auth_headers
-from policy import LeaseClock, available, busy, cleanup_reason, count_to_create, is_pending
+from policy import LeaseClock, LeaseLost, available, busy, cleanup_reason, count_to_create, is_pending
 
 # Shorter than the 6-minute deadline in Functions.cs, so this process ends (and its lease expires)
 # even when the .NET parent is gone.
@@ -61,8 +61,10 @@ def allowlist_egress_policy(hosts_csv):
 def wait_for_egress_enforcement(sandbox, hosts_csv, timeout=60, interval=1):
     """Return only once the proxy denies an unlisted host and still serves a listed one.
 
-    Policy changes propagate asynchronously. A connection failure proves nothing, so only the
-    proxy's explicit 403 counts as a denial. Raises (fail closed) when that is never observed.
+    Policy changes propagate asynchronously. A 403 alone could come from the host itself, so the
+    proxy's own decision log must also show the denial. The sandbox is new and starts without a
+    policy, so any denied probe in its log is a result of the policy just set. Raises (fail closed)
+    when enforcement is never confirmed.
     """
     if any(fnmatch.fnmatch(EGRESS_DENIED_PROBE, h.strip()) for h in hosts_csv.split(',')):
         raise ValueError(f'EGRESS_HOSTS must not allow {EGRESS_DENIED_PROBE}; it is the denied-host probe')
@@ -72,9 +74,14 @@ def wait_for_egress_enforcement(sandbox, hosts_csv, timeout=60, interval=1):
                               f'https://{host} 2>/dev/null || true')
         return (result.stdout or '').strip()
 
+    def proxy_denied(host):
+        return any((e.host or '').lower().partition(':')[0] == host
+                   for e in sandbox.get_egress_decisions().http.denied or [])
+
     deadline = time.monotonic() + timeout
     while True:
-        if status(EGRESS_DENIED_PROBE) == '403' and status(EGRESS_ALLOWED_PROBE) not in ('', '000', '403'):
+        if (status(EGRESS_DENIED_PROBE) == '403' and proxy_denied(EGRESS_DENIED_PROBE)
+                and status(EGRESS_ALLOWED_PROBE) not in ('', '000', '403')):
             return
         if time.monotonic() >= deadline:
             raise RuntimeError('Egress policy enforcement not confirmed')
@@ -91,12 +98,35 @@ def identity_hidden(sandbox):
 def start_deadline(seconds=PASS_DEADLINE_SECONDS):
     """Hard-exit a hung pass. os._exit is deliberate: a blocked SDK call cannot be interrupted."""
     def expire():
-        event('reconcile-error', errorType='DeadlineExceeded', status=None)
-        os._exit(1)
+        # Logging may raise (stdout closed because the parent died) or block, so it runs in its own
+        # thread with a time limit and can never prevent the exit.
+        try:
+            log = threading.Thread(target=event, args=('reconcile-error',),
+                                   kwargs={'errorType': 'DeadlineExceeded', 'status': None}, daemon=True)
+            log.start()
+            log.join(2)
+        finally:
+            os._exit(1)
     timer = threading.Timer(seconds, expire)
     timer.daemon = True
     timer.start()
     return timer
+
+
+@contextmanager
+def close_on_lease_loss(session, guard, interval=1):
+    """Close a blocking exec session as soon as the lease is lost."""
+    done = threading.Event()
+    def watch():
+        while not done.wait(interval):
+            try: guard()
+            except LeaseLost:
+                session.close(); return
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try: yield
+    finally:
+        done.set(); thread.join(timeout=5)
 
 
 @contextmanager
@@ -229,6 +259,7 @@ class Controller:
         self.guard()
         # Unique names + ownership labels are our recovery journal; don't blindly retry creation.
         sandbox = self.sbg.get_sandbox_client(self.create_sandbox(name, placeholder))
+        listening = False
         try:
             if not identity_hidden(self.wait_running(sandbox.sandbox_id)):
                 raise RuntimeError('Group identity is not confirmed hidden from the sandbox')
@@ -251,38 +282,69 @@ class Controller:
                 raise ValueError('Invalid registration input')
             # Registration secret travels on exec stdin, not command args, labels, guest env or a file.
             payload = ('\n'.join((self.org,self.pool,name,pat))+'\n').encode()
-            with sandbox.start_exec_session('/usr/local/bin/azp-register',user='root',allocate_terminal=False) as session:
-                session.send_input(payload)
-                session.close_input()
+            with sandbox.start_exec_session('/usr/local/bin/azp-register',user='root',allocate_terminal=False,
+                    connect_timeout=5,handshake_timeout=5) as session:
+                # Opening the session can block for longer than the lease lasts; check again before
+                # sending the input that starts the registration.
+                self.guard()
                 rc = None
-                for message in session:
-                    if message.type == 'exit_code': rc=message.exit_code; break
-                    if message.type == 'error': raise RuntimeError('Registration stream error')
+                with close_on_lease_loss(session, self.guard):
+                    session.send_input(payload)
+                    session.close_input()
+                    for message in session:
+                        if message.type == 'exit_code': rc=message.exit_code; break
+                        if message.type == 'error': raise RuntimeError('Registration stream error')
+                self.guard()
                 if rc != 0: raise RuntimeError('Agent registration failed')
             del payload, pat
             self.guard()
             if not placeholder:
+                listening = True
                 with sandbox.start_exec_session('/usr/local/bin/azp-listen',user='root',
-                        allocate_terminal=False,run_detached=True):
+                        allocate_terminal=False,run_detached=True,connect_timeout=5,handshake_timeout=5):
                     pass
             event('agent-provisioned', agent=name, sandboxId=sandbox.sandbox_id, placeholder=placeholder)
             if placeholder:
                 self.guard(); sandbox.delete()
-        except Exception:
+        except Exception as ex:
+            if not listening and not self.owns_lease():
+                # Fence our own half-built sandbox: closing the session does not stop the process in
+                # it. No listener was started, so no job can be running. This is the one change made
+                # without the lease; it only touches the sandbox this call created.
+                try: sandbox.delete()
+                except AzureError as failed:
+                    event('sandbox-delete-failed', sandboxId=sandbox.sandbox_id, status=getattr(failed,'status_code',None))
             # A request may have succeeded remotely before failing locally; the next reconciliation
             # observes the sandbox and registration. Never launch a listener twice.
-            event('bootstrap-incomplete', agent=name, sandboxId=sandbox.sandbox_id)
+            event('bootstrap-incomplete', agent=name, sandboxId=sandbox.sandbox_id, errorType=type(ex).__name__)
             raise
+
+    def owns_lease(self):
+        try: self.guard()
+        except LeaseLost: return False
+        return True
+
+    def attempt(self, action, item):
+        """Run one cleanup request. A failure is recorded and must not stop cleanup of the others.
+
+        LeaseLost is not caught: it aborts the pass immediately.
+        """
+        try: action(item)
+        except (AzureError, requests.RequestException) as ex:
+            self.cleanup_failures += 1
+            event('cleanup-failed', action=action.__name__, errorType=type(ex).__name__,
+                  status=getattr(ex,'status_code',None))
+            return False
+        return True
 
     def delete_expired(self, items, now):
         """Emergency cutoff that needs no Azure DevOps call. Younger workers are left alone."""
         for s in items:
             if now-int(s.labels['created']) < self.hard: continue
-            try: self.delete_sandbox(s)
-            except HttpResponseError as ex:
-                event('sandbox-delete-failed', sandboxId=s.id, status=ex.status_code)
+            self.attempt(self.delete_sandbox, s)
 
     def reconcile(self):
+        self.cleanup_failures = 0
         agents_error = None
         try: agents = self.agents()
         except Exception as ex: agents_error = ex
@@ -311,7 +373,7 @@ class Controller:
         for s in items:
             name = s.labels['agent']
             if name == self.placeholder:
-                if template_ready or now-int(s.labels['created'])>=self.idle: self.delete_sandbox(s)
+                if template_ready or now-int(s.labels['created'])>=self.idle: self.attempt(self.delete_sandbox, s)
                 continue
             age = now-int(s.labels['created'])
             a = agents.get(name)
@@ -322,15 +384,17 @@ class Controller:
                 # Disable first to stop new assignments, then observe again on a later pass.
                 # Hard lifetime is an explicit emergency cutoff, even for a stuck job.
                 if a and a.get('enabled',True):
-                    self.disable(a); workers.append((s,a,True)); continue
+                    # If disabling fails, the hard lifetime still deletes the sandbox in this pass.
+                    if self.attempt(self.disable, a) or reason!='hard-lifetime':
+                        workers.append((s,a,True)); continue
                 if a and busy(a) and reason!='hard-lifetime':
                     workers.append((s,a,True)); continue
-                self.delete_sandbox(s)
+                self.attempt(self.delete_sandbox, s)
                 # Keep registration until the sandbox no longer appears; next pass removes it.
                 workers.append((s,a,True)); continue
             # Disabled agents are draining; don't count them as available or re-enable them.
             if a and not a.get('enabled',True):
-                if not busy(a): self.delete_sandbox(s)
+                if not busy(a): self.attempt(self.delete_sandbox, s)
                 workers.append((s,a,True)); continue
             workers.append((s,a,False))
         # Clean offline registrations whose sandbox disappeared. Never remove the placeholder.
@@ -338,9 +402,9 @@ class Controller:
             if name == self.placeholder or name in names: continue
             if re.fullmatch(re.escape(self.prefix)+r'-\d+-[0-9a-f]{8}',name):
                 age=now-int(name.split('-')[-2])
-                if a.get('enabled',True): self.disable(a)
-                elif not busy(a) or age>=self.hard: self.delete_agent(a)
-        ready = sum(available(a,draining) for _,a,draining in workers)
+                if a.get('enabled',True): self.attempt(self.disable, a)
+                elif not busy(a) or age>=self.hard: self.attempt(self.delete_agent, a)
+        ready = sum(available(a,draining,now-int(s.labels['created'])) for s,a,draining in workers)
         # Count every existing sandbox, including those being deleted, against the hard limit.
         target = count_to_create(pending,ready,len(items),self.max) if queue_ok else 0
         event('pool-state',pending=pending,existing=len(items),available=ready,create=target)
@@ -348,11 +412,13 @@ class Controller:
         # Scale-from-zero stays off (queue_ok) until the template is registered again.
         if not template_ready and not placeholders and len(items)<self.max:
             self.boot(self.placeholder, placeholder=True)
-            return
-        if target:
+        elif target:
             with concurrent.futures.ThreadPoolExecutor(max_workers=target) as executor:
                 futures=[executor.submit(self.boot,f'{self.prefix}-{int(time.time())}-{uuid.uuid4().hex[:8]}') for _ in range(target)]
                 for f in futures: f.result()
+        if self.cleanup_failures:
+            # Everything else was still attempted; report the pass as failed so the alerts see it.
+            raise RuntimeError('Cleanup incomplete')
 
 
 def main():

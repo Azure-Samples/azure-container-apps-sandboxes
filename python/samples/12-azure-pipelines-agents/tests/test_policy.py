@@ -18,11 +18,16 @@ class PolicyTests(unittest.TestCase):
     def test_failed_boot(self): self.assertEqual(cleanup_reason(301,None,300,4500,1),'idle-or-bootstrap-timeout')
     def test_hard_cutoff(self): self.assertEqual(cleanup_reason(4500,{'assignedRequest':{'requestId':1}},300,4500,1),'hard-lifetime')
     def test_available(self):
-        self.assertTrue(available({'id':1},False))
-        self.assertFalse(available(None,False))
-        self.assertFalse(available({'id':1},True))
-        self.assertFalse(available({'assignedRequest':{'requestId':1}},False))
-        self.assertFalse(available({'lastCompletedRequest':{'requestId':1}},False))
+        online={'id':1,'status':'online'}
+        self.assertTrue(available(online,False,600))
+        self.assertFalse(available(None,False,10))
+        self.assertFalse(available(online,True,600))
+        self.assertFalse(available({**online,'assignedRequest':{'requestId':1}},False,600))
+        self.assertFalse(available({**online,'lastCompletedRequest':{'requestId':1}},False,600))
+    def test_offline_agent_is_available_only_while_starting(self):
+        offline={'id':1,'status':'offline'}
+        self.assertTrue(available(offline,False,30))
+        self.assertFalse(available(offline,False,90))
 
 class LeaseClockTests(unittest.TestCase):
     def setUp(self):

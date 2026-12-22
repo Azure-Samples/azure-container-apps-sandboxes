@@ -42,6 +42,7 @@ function Invoke-Az {
     }
 }
 
+# For reads where any failure may be treated as "no value". Do not use it to decide on creating something.
 function Get-AzOptional {
     $ErrorActionPreference = 'Continue'
     $out = & $AzExe @AzPrefix @args 2>$null
@@ -88,8 +89,10 @@ Write-Host "Application Insights: $App ($($Ai.location))"
 $ActionGroupId = Get-Setting 'ALERT_ACTION_GROUP_ID' $null
 if (-not $ActionGroupId) {
     $AgName = "ag-acaado-$Suffix"
-    $ActionGroupId = Get-AzOptional monitor action-group show -g $Rg -n $AgName --query id -o tsv
-    if ($ActionGroupId) {
+    # List instead of show: a failed read must abort, not recreate the group and replace its receivers.
+    $AgNames = @(Invoke-Az monitor action-group list -g $Rg --query '[].name' -o tsv)
+    if ($AgNames -contains $AgName) {
+        $ActionGroupId = Invoke-Az monitor action-group show -g $Rg -n $AgName --query id -o tsv
         Write-Host "Reusing action group $AgName (receivers unchanged)."
     } else {
         $Email = Get-Setting 'ALERT_EMAIL' $null

@@ -1,6 +1,14 @@
 """Pure reconciliation decisions. No cloud dependencies."""
 import time
 
+# A listener needs a few seconds to come online after provisioning. Until this sandbox age, an offline
+# agent counts as starting, so the next pass does not create a second worker for the same job.
+STARTUP_GRACE_SECONDS = 90
+
+
+class LeaseLost(RuntimeError):
+    """This pass no longer owns the pool and must stop making changes."""
+
 
 class LeaseClock:
     """Local view of lease ownership that fails closed.
@@ -22,7 +30,7 @@ class LeaseClock:
 
     def guard(self):
         if self._lost or self._now() >= self._until:
-            raise RuntimeError('Controller lease lost')
+            raise LeaseLost('Controller lease lost')
 
 
 def is_pending(job):
@@ -38,9 +46,11 @@ def completed(agent):
     return bool(agent and agent.get('lastCompletedRequest') and not busy(agent))
 
 
-def available(agent, draining):
-    # A sandbox without a registration (failed bootstrap) cannot take a job, so it is not capacity.
-    return bool(agent) and not draining and not busy(agent) and not completed(agent)
+def available(agent, draining, age):
+    # A sandbox without a registration, or whose listener never came online, cannot take a job.
+    if not agent or draining or busy(agent) or completed(agent):
+        return False
+    return agent.get('status', '').lower() == 'online' or age < STARTUP_GRACE_SECONDS
 
 
 def count_to_create(pending, ready, existing, maximum):

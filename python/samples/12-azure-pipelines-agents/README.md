@@ -269,6 +269,8 @@ Run the commands from this sample's directory.
    assigns roles, then leaves the Function App **stopped**.
 
    It can be re-run after a partial failure with the same variables:
+   - A failed Azure CLI read stops the script; it is never treated as a
+     missing resource.
    - Existing resources are validated (location, Key Vault RBAC mode,
      Linux EP1 plan) and reused, never recreated.
    - An image tag that already exists in ACR is not rebuilt. Set
@@ -399,6 +401,7 @@ new `$env:TAG` and `$env:ALLOW_CONTROLLER_STOP = "1"` after draining.
 The controller writes one sanitized JSON event per action to Application
 Insights `traces`: `inventory`, `pool-state`, `agent-provisioned`,
 `agent-draining`, `sandbox-delete-requested`, `sandbox-delete-failed`,
+`cleanup-failed`,
 `agent-removed`, `agents-unavailable`, `queue-unavailable`,
 `bootstrap-incomplete`, `lease-busy`, `reconcile-error`. Successful passes are logged
 as `Pool reconciliation: ...` and failed passes as
@@ -457,8 +460,9 @@ workers are not cleaned up. Do not stop it while workers are running.
 `EGRESS_MODE=allowlist` (default) applies a deny-by-default egress policy
 with one allow rule per host in `EGRESS_HOSTS`, before agent
 registration. Policies propagate asynchronously, so the controller waits
-until the proxy answers 403 for `example.com` and still serves
-`dev.azure.com`; otherwise it registers no agent. Keep `example.com` out
+until the proxy answers 403 for `example.com`, its decision log shows
+that denial, and `dev.azure.com` still works; otherwise it registers no
+agent. Keep `example.com` out
 of the allowlist. The baseline list covers Azure DevOps, public NuGet/npm and
 tool installers. Add exactly the hosts you need for private feeds, test
 dependencies and artifact locations.
@@ -514,7 +518,11 @@ arbitrary malicious PRs safe:
 - **Failures.** A failed bootstrap is retired after `IDLE_SECONDS`
   (300). The hard lifetime (`MAX_LIFETIME_SECONDS`, 75 min) is an
   emergency cutoff even for a stuck job; Azure DevOps reports a lost
-  agent. Set pipeline job timeouts below it (60 min).
+  agent. Set pipeline job timeouts below it (60 min). A cleanup request
+  that fails does not stop the rest of the cleanup, but the pass is
+  reported as failed. A worker that is still offline 90 seconds after
+  its creation no longer counts as available, so queued jobs get a
+  replacement if a slot is free.
 - **Sandbox lifecycle.** Auto-suspend is disabled for workers, because
   listener traffic may not count as activity. Stopped sandboxes
   auto-delete.
@@ -570,7 +578,8 @@ Not yet validated; check before broad rollout:
 
 - The hardening added after the measured run: identity hidden from
   sandboxes, egress enforcement probe, PAT handover on stdin, lease and
-  pass deadlines, cleanup during outages, and the updated alert queries.
+  pass deadlines, cleanup during outages, the updated alert queries, and
+  the stricter existence checks in `infra/deploy.ps1`.
 - Cancellation mid-job, controller restart during running jobs, and boot
   failures under load.
 - Lease loss and long Azure DevOps API outages.

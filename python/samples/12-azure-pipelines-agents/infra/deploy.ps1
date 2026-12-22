@@ -41,16 +41,16 @@ function Invoke-Az {
     }
 }
 
-# Runs an az read command that is expected to fail when the resource does not exist.
-# Returns trimmed stdout, or $null when the command fails or prints nothing.
-function Get-AzOptional {
-    # Windows PowerShell 5.1 turns redirected native stderr into a terminating error under 'Stop'.
-    $ErrorActionPreference = 'Continue'
-    $out = & $AzExe @AzPrefix @args 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
-    $text = (@($out) -join "`n").Trim()
-    if ($text) { return $text }
-    return $null
+# Existence is decided from a successful list, never from a failed 'show': a sign-in, network or
+# service error aborts the script instead of looking like a missing resource.
+function Test-AzGroup {
+    return ("$(Invoke-Az group exists -n $RG)".Trim() -eq 'true')
+}
+
+function Test-AzResource($ResourceType, $ResourceName) {
+    if (-not (Test-AzGroup)) { return $false }
+    $names = @(Invoke-Az resource list -g $RG --resource-type $ResourceType --query '[].name' -o tsv)
+    return ($names -contains $ResourceName)
 }
 
 function Get-Setting($Name, $Default) {
@@ -89,9 +89,13 @@ function Set-RoleAssignment($PrincipalId, $Role, $Scope) {
 }
 
 function Publish-Image($Registry, $Repository, $Tag, $ContextDir) {
-    $digest = Get-AzOptional acr repository show -n $Registry --image "${Repository}:$Tag" --query digest -o tsv
-    if ($digest) {
-        Write-Host "Image ${Repository}:$Tag already exists ($digest); not rebuilding. Set TAG to publish a new build."
+    $repositories = @(Invoke-Az acr repository list -n $Registry -o tsv)
+    $tags = @()
+    if ($repositories -contains $Repository) {
+        $tags = @(Invoke-Az acr repository show-tags -n $Registry --repository $Repository -o tsv)
+    }
+    if ($tags -ccontains $Tag) {
+        Write-Host "Image ${Repository}:$Tag already exists; not rebuilding. Set TAG to publish a new build."
         return
     }
     Write-Host "Building ${Repository}:$Tag from $ContextDir"
@@ -176,46 +180,47 @@ try {
     Write-Host "Deploying to subscription $Sub in $Location"
 
     # Pre-flight: never stop a running controller implicitly; it may be supervising live jobs.
-    $AppState = Get-AzOptional functionapp show -g $RG -n $App --query state -o tsv
+    $AppState = $null
+    if (Test-AzResource 'Microsoft.Web/sites' $App) {
+        $AppState = Invoke-Az functionapp show -g $RG -n $App --query state -o tsv
+        if (-not $AppState) { throw "Could not read the state of Function App $App." }
+    }
     if ($AppState -eq 'Running' -and $env:ALLOW_CONTROLLER_STOP -ne '1') {
         throw "Function App $App is Running. Drain live jobs, then set `$env:ALLOW_CONTROLLER_STOP = '1' to let this script stop and reconfigure it."
     }
 
     Invoke-Az provider register --namespace Microsoft.App --wait
 
-    $RgLocation = Get-AzOptional group show -n $RG --query location -o tsv
-    if ($RgLocation) {
-        Assert-Location 'resource group' $RG $RgLocation
+    if (Test-AzGroup) {
+        Assert-Location 'resource group' $RG (Invoke-Az group show -n $RG --query location -o tsv)
         Write-Host "Reusing existing resource group: $RG"
     } else {
         Invoke-Az group create -n $RG -l $Location -o none
     }
 
-    $SbgLocation = Get-AzOptional resource show -g $RG -n $SBG --resource-type Microsoft.App/sandboxGroups --api-version 2026-02-01-preview --query location -o tsv
-    if ($SbgLocation) { Assert-Location 'sandbox group' $SBG $SbgLocation }
+    if (Test-AzResource 'Microsoft.App/sandboxGroups' $SBG) {
+        Assert-Location 'sandbox group' $SBG (Invoke-Az resource show -g $RG -n $SBG --resource-type Microsoft.App/sandboxGroups --api-version 2026-02-01-preview --query location -o tsv)
+    }
     # Declarative and idempotent: keeps the hard sandbox cap and identity in the desired state.
     Invoke-Az deployment group create -g $RG -n 'sandbox-group' --template-file $BicepFile --parameters "name=$SBG" "location=$Location" "maxSandboxCount=$MaxSandboxes" -o none
 
-    $AcrLocation = Get-AzOptional acr show -g $RG -n $ACR --query location -o tsv
-    if ($AcrLocation) {
-        Assert-Location 'container registry' $ACR $AcrLocation
+    if (Test-AzResource 'Microsoft.ContainerRegistry/registries' $ACR) {
+        Assert-Location 'container registry' $ACR (Invoke-Az acr show -g $RG -n $ACR --query location -o tsv)
         Write-Host "Reusing existing container registry: $ACR"
     } else {
         Invoke-Az acr create -g $RG -n $ACR -l $Location --sku Basic --admin-enabled false -o none
     }
 
-    $StorageLocation = Get-AzOptional storage account show -g $RG -n $Storage --query location -o tsv
-    if ($StorageLocation) {
-        Assert-Location 'storage account' $Storage $StorageLocation
+    if (Test-AzResource 'Microsoft.Storage/storageAccounts' $Storage) {
+        Assert-Location 'storage account' $Storage (Invoke-Az storage account show -g $RG -n $Storage --query location -o tsv)
         Write-Host "Reusing existing storage account: $Storage"
     } else {
         Invoke-Az storage account create -g $RG -n $Storage -l $Location --sku Standard_LRS --allow-blob-public-access false -o none
     }
 
     # Key Vault create is not safe to call unconditionally on a resumed deployment.
-    $VaultJson = Get-AzOptional keyvault show -g $RG -n $KV -o json
-    if ($VaultJson) {
-        $Vault = $VaultJson | ConvertFrom-Json
+    if (Test-AzResource 'Microsoft.KeyVault/vaults' $KV) {
+        $Vault = Invoke-Az keyvault show -g $RG -n $KV -o json | Out-String | ConvertFrom-Json
         Assert-Location 'Key Vault' $KV $Vault.location
         if ($Vault.properties.enableRbacAuthorization -ne $true) {
             throw "Existing Key Vault $KV does not use Azure RBAC. Review its access configuration before continuing."
@@ -237,9 +242,8 @@ try {
     }
     Set-RoleAssignment $SbgPrincipal 'AcrPull' $AcrId
 
-    $PlanJson = Get-AzOptional functionapp plan show -g $RG -n $Plan -o json
-    if ($PlanJson) {
-        $PlanInfo = $PlanJson | ConvertFrom-Json
+    if (Test-AzResource 'Microsoft.Web/serverfarms' $Plan) {
+        $PlanInfo = Invoke-Az functionapp plan show -g $RG -n $Plan -o json | Out-String | ConvertFrom-Json
         Assert-Location 'App Service plan' $Plan $PlanInfo.location
         if ($PlanInfo.sku.name -ne 'EP1' -or $PlanInfo.reserved -ne $true) {
             throw "Existing plan $Plan is '$($PlanInfo.sku.name)' (Linux: $($PlanInfo.reserved)), expected Linux EP1. Review it before continuing."
