@@ -109,7 +109,7 @@ sequenceDiagram
     C->>S: Create sandbox from disk image,<br/>with ownership labels
     S-->>W: Boot a fresh microVM
     activate W
-    C->>W: Set lifecycle + deny-default egress policy
+    C->>W: Set lifecycle + deny-default egress policy,<br/>wait until the proxy enforces it
     C->>W: exec azp-register (registration PAT on stdin only)
     W->>A: config.sh registers the agent (user azp)
     Note over W: PAT and registration logs deleted
@@ -155,12 +155,16 @@ while no worker exists.
 | Sandbox data plane | Function App system-assigned managed identity (Container Apps SandboxGroup Data Owner) |
 | Key Vault references | Function App identity (Key Vault Secrets User) |
 | Pull controller image | Function App identity (AcrPull) |
-| Import agent disk image | Sandbox group system-assigned identity (AcrPull) |
+| Import agent disk image | Sandbox group system-assigned identity (AcrPull), hidden from every sandbox |
 | Queue/agent management | `ado-controller-pat` (Agent Pools: Read & manage), never sent to a sandbox |
-| Agent registration | `ado-agent-registration-pat`, sent on exec stdin only, removed before the listener starts |
+| Agent registration | `ado-agent-registration-pat`, sent on exec stdin only, never in process arguments, removed before the listener starts |
 | Pipeline job | Native agent listener and job credentials |
 
-No Azure identity is attached to job sandboxes. The listener and job run
+A sandbox can by default get tokens for its group's managed identity.
+The controller creates every sandbox with `identitySettings` set to
+`None` for that identity, so jobs cannot use its `AcrPull` role, and
+registers no agent unless the service confirms the setting. Do not
+attach user-assigned identities to this group. The listener and job run
 as the non-root `azp` user without sudo. Azure DevOps authentication is
 independent of Azure: the Azure DevOps organization can be in a
 different Entra tenant from the Azure subscription.
@@ -169,7 +173,7 @@ different Entra tenant from the Azure subscription.
 
 | Part | Technology | Why |
 | --- | --- | --- |
-| Control loop | Durable Functions, .NET 10 isolated | A timer restarts the singleton orchestration if it ever stops. Durable timers and `ContinueAsNew` keep the loop running across restarts without growing history. The activity stops a hung pass after 6 minutes. |
+| Control loop | Durable Functions, .NET 10 isolated | A timer restarts the singleton orchestration if it ever stops. Durable timers and `ContinueAsNew` keep the loop running across restarts without growing history. The activity stops a hung pass after 6 minutes; the Python process stops itself slightly earlier. |
 | Reconciler | Python 3.13 | The sandbox SDK ships for Python, with no .NET package on NuGet at the time of writing. It covers everything needed here: create, policies, exec streams and delete. |
 | Scheduling rules | `policy.py`, no cloud dependencies | Scaling and retirement decisions are unit tested offline. |
 | Worker | Official Linux Azure Pipelines agent, version and SHA-256 pinned | Existing pipelines run unchanged. |
@@ -334,7 +338,9 @@ Run the commands from this sample's directory.
 
 ## Measured results
 
-Reference deployment in Sweden Central, `MAX_SANDBOXES=3`, `4000m` CPU /
+These numbers predate the hardening listed under
+[Tests and validation](#tests-and-validation). Reference deployment in
+Sweden Central, `MAX_SANDBOXES=3`, `4000m` CPU /
 `8192Mi` per sandbox. Each pipeline run had three parallel jobs (version
 calculation with GitVersion, a .NET build and test, an Angular
 lint/build/test). Measured from controller telemetry on 2026-12-16,
@@ -373,10 +379,17 @@ az functionapp config appsettings set -g $env:RG -n "func-acaado-$($env:SUFFIX)"
 ```
 
 The settings change restarts the Function App. Make the change while no
-jobs are running: a restart pauses provisioning and cleanup for about a
-minute. Running workers keep their old image; new workers use the new
+jobs are queued or running: a restart pauses provisioning and cleanup for
+about a minute. Running workers keep their old image; new workers use the new
 disk. Keep the previous disk image until the new one has passed a
 pipeline run; rolling back is the same command with the old ID.
+
+Then refresh the placeholder. Azure DevOps matches job demands against
+its capabilities while no worker exists, and it still advertises the old
+image's tools. With the pool drained, delete the offline
+`<prefix>-placeholder` agent in the pool; the controller registers a new
+one from the current disk image on its next pass. Do the same after a
+rollback.
 
 The controller image is updated the same way: run `deploy.ps1` with a
 new `$env:TAG` and `$env:ALLOW_CONTROLLER_STOP = "1"` after draining.
@@ -384,9 +397,10 @@ new `$env:TAG` and `$env:ALLOW_CONTROLLER_STOP = "1"` after draining.
 ## Monitoring and alerts
 
 The controller writes one sanitized JSON event per action to Application
-Insights `traces`: `pool-state`, `agent-provisioned`, `agent-draining`,
-`sandbox-delete-requested`, `agent-removed`, `queue-unavailable`,
-`bootstrap-incomplete`, `reconcile-error`. Successful passes are logged
+Insights `traces`: `inventory`, `pool-state`, `agent-provisioned`,
+`agent-draining`, `sandbox-delete-requested`, `sandbox-delete-failed`,
+`agent-removed`, `agents-unavailable`, `queue-unavailable`,
+`bootstrap-incomplete`, `lease-busy`, `reconcile-error`. Successful passes are logged
 as `Pool reconciliation: ...` and failed passes as
 `Reconciliation failed: ...`.
 
@@ -396,9 +410,9 @@ Insights on the Function App first; `deploy.ps1` does not create it.
 
 | Rule | Fires when |
 | --- | --- |
-| `alert-acaado-<suffix>-heartbeat` (Sev 1) | no successful reconciliation in 15 minutes: controller stopped or crashed, Key Vault reference broken, controller PAT expired or revoked |
+| `alert-acaado-<suffix>-heartbeat` (Sev 1) | no successful reconciliation in 15 minutes (skipped `lease-busy` passes do not count): controller stopped or crashed, lease stuck, Key Vault reference broken, controller PAT expired or revoked |
 | `alert-acaado-<suffix>-errors` (Sev 2) | 3+ failed reconciliations or queue-API failures in 15 minutes, for example an expired registration PAT (`bootstrap-incomplete`) |
-| `alert-acaado-<suffix>-worker-lifetime` (Sev 2) | a worker provisioned more than 80 minutes ago has not been removed: the 75-minute hard cutoff or cleanup failed (orphan or stuck sandbox) |
+| `alert-acaado-<suffix>-worker-lifetime` (Sev 2) | the controller still sees a sandbox older than 80 minutes: the 75-minute hard cutoff or cleanup failed (orphan or stuck sandbox) |
 
 ```powershell
 $env:ALERT_EMAIL = "<ops-mailbox>"   # or $env:ALERT_ACTION_GROUP_ID = "<existing action group resource id>"
@@ -442,7 +456,10 @@ workers are not cleaned up. Do not stop it while workers are running.
 
 `EGRESS_MODE=allowlist` (default) applies a deny-by-default egress policy
 with one allow rule per host in `EGRESS_HOSTS`, before agent
-registration. The baseline list covers Azure DevOps, public NuGet/npm and
+registration. Policies propagate asynchronously, so the controller waits
+until the proxy answers 403 for `example.com` and still serves
+`dev.azure.com`; otherwise it registers no agent. Keep `example.com` out
+of the allowlist. The baseline list covers Azure DevOps, public NuGet/npm and
 tool installers. Add exactly the hosts you need for private feeds, test
 dependencies and artifact locations.
 
@@ -467,9 +484,12 @@ The image has no Chromium, Docker or container engine. Browser tests and
 Testcontainers need separately validated support. `Cache@2` uses the
 Azure DevOps remote cache; nothing persists on worker disks.
 
-Job code runs as the same UID as the agent and can read that agent's own
-native credentials. MicroVM isolation alone does not make arbitrary
-malicious PRs safe:
+**Trusted jobs only.** Job code runs as the same UID as the agent and can
+read that agent's own native credentials. The one-job-per-sandbox
+guarantee holds for normal jobs, but a malicious job could start its own
+listener with those credentials and accept another job before the
+controller retires the agent. MicroVM isolation alone does not make
+arbitrary malicious PRs safe:
 
 - Use repository-scoped job authorization.
 - Limit service connections and pool permissions.
@@ -489,7 +509,8 @@ malicious PRs safe:
   pass deletes its sandbox once the agent is not busy, and a pass after
   that removes the registration once the sandbox has disappeared. The
   sandbox counts against the cap until then. The listener is never
-  restarted, so a sandbox never runs a second job.
+  restarted, so a sandbox never runs a second job unless a job is
+  malicious (see [Networking and trust](#networking-and-trust)).
 - **Failures.** A failed bootstrap is retired after `IDLE_SECONDS`
   (300). The hard lifetime (`MAX_LIFETIME_SECONDS`, 75 min) is an
   emergency cutoff even for a stuck job; Azure DevOps reports a lost
@@ -498,10 +519,15 @@ malicious PRs safe:
   listener traffic may not count as activity. Stopped sandboxes
   auto-delete.
 - **Serialization.** A renewable blob lease serializes reconciliations
-  across duplicate activity deliveries. The sandbox group's hard count
+  across duplicate activity deliveries. The controller stops making
+  changes before a lease it cannot renew would expire, and the Python
+  process ends itself after 5.5 minutes so a hung pass cannot hold the
+  lease. The sandbox group's hard count
   limit is a second guard against exceeding the cap.
-- **Outages.** If the Azure DevOps API is unavailable, cleanup of
-  sandboxes still proceeds but no new workers are created. A controller
+- **Outages.** If the Azure DevOps queue API is unavailable, cleanup
+  still proceeds but no new workers are created. If the agents API is
+  also unavailable, the controller cannot tell which workers are busy: it
+  deletes only sandboxes past the hard lifetime and leaves the rest. A controller
   or platform outage delays cleanup until recovery, and the heartbeat
   alert reports it. A separately hosted cleanup watchdog is not part of
   this sample.
@@ -525,7 +551,8 @@ uv run --no-project --python 3.13 --with-requirements controller/requirements.tx
 ```
 
 `tests/test_egress.py` validates the egress policy against the real SDK
-models and is skipped when the SDK is not installed. Other checks:
+models, and `tests/test_reconcile.py` runs the reconciler against fakes.
+Both are skipped only when the SDK is not installed. Other checks:
 
 ```bash
 dotnet build controller/Controller.csproj -c Release
@@ -541,6 +568,9 @@ Validated live in the reference deployment:
 
 Not yet validated; check before broad rollout:
 
+- The hardening added after the measured run: identity hidden from
+  sandboxes, egress enforcement probe, PAT handover on stdin, lease and
+  pass deadlines, cleanup during outages, and the updated alert queries.
 - Cancellation mid-job, controller restart during running jobs, and boot
   failures under load.
 - Lease loss and long Azure DevOps API outages.

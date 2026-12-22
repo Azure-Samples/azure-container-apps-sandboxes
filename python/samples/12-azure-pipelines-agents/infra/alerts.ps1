@@ -13,8 +13,8 @@
 #   heartbeat        no successful reconciliation for 15 minutes (controller stopped, crashed,
 #                    Azure DevOps auth failing, PAT expired, lease stuck)
 #   errors           3+ failed reconciliations or queue-API failures in 15 minutes
-#   worker-lifetime  a worker provisioned more than WORKER_ALERT_MINUTES ago (default 80) has not been
-#                    removed: the 75-minute hard cutoff or cleanup did not work (orphan or stuck sandbox)
+#   worker-lifetime  the controller still sees a sandbox older than WORKER_ALERT_MINUTES (default 80):
+#                    the 75-minute hard cutoff or cleanup did not work (orphan or stuck sandbox)
 $ErrorActionPreference = 'Stop'
 
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
@@ -108,17 +108,16 @@ if (-not $ActionGroupId) {
     }
 }
 
+# Uses the sandbox inventory logged by every pass (also failed ones), not provisioning history, so the
+# alert stays active for as long as the sandbox exists.
 $WorkerQuery = @"
-let events = traces
-    | where message startswith 'Pool reconciliation: '
-    | mv-expand line = split(substring(message, 21), '\n')
-    | extend e = parse_json(tostring(line))
-    | extend ev = tostring(e.event), agent = tostring(e.agent);
-events
-| where ev == 'agent-provisioned' and tobool(e.placeholder) == false
-| summarize provisioned = min(timestamp) by agent
-| join kind=leftanti (events | where ev == 'agent-removed' | distinct agent) on agent
-| where provisioned < ago($($WorkerAlertMinutes)m)
+traces
+| extend payload = case(message startswith 'Pool reconciliation: ', substring(message, 21),
+                        message startswith 'Reconciliation failed: ', substring(message, 23), '')
+| where isnotempty(payload)
+| mv-expand line = split(payload, '\n')
+| extend e = parse_json(tostring(line))
+| where tostring(e.event) == 'inventory' and tolong(e.oldestAgeSeconds) > $($WorkerAlertMinutes * 60)
 "@
 
 $Rules = @(
@@ -127,7 +126,8 @@ $Rules = @(
         Operator = 'LessThan'; Threshold = 1
         Display = "ACA pool controller ($Suffix): no successful reconciliation"
         Description = 'No successful pool reconciliation in 15 minutes. Queued jobs are not provisioned and finished workers are not cleaned up. Check the Function App state, Key Vault references, Azure DevOps PAT validity and controller traces.'
-        Query = "traces | where message startswith 'Pool reconciliation: '"
+        # A lease-busy pass exits successfully without reconciling anything; it is not a heartbeat.
+        Query = "traces | where message startswith 'Pool reconciliation: ' and message !contains 'lease-busy'"
     },
     @{
         Name = 'errors'; Severity = 2; Frequency = 'PT5M'; Window = 'PT15M'
@@ -137,10 +137,10 @@ $Rules = @(
         Query = "traces | where message startswith 'Reconciliation failed' or (message startswith 'Pool reconciliation: ' and message has '`"event`": `"queue-unavailable`"')"
     },
     @{
-        Name = 'worker-lifetime'; Severity = 2; Frequency = 'PT15M'; Window = 'PT6H'
+        Name = 'worker-lifetime'; Severity = 2; Frequency = 'PT5M'; Window = 'PT15M'
         Operator = 'GreaterThan'; Threshold = 0
         Display = "ACA pool controller ($Suffix): worker older than $WorkerAlertMinutes minutes"
-        Description = "A worker sandbox/agent provisioned more than $WorkerAlertMinutes minutes ago has not been removed. The hard lifetime cutoff or cleanup failed; inspect the sandbox group and the agent pool for orphans."
+        Description = "A sandbox created more than $WorkerAlertMinutes minutes ago still exists. The hard lifetime cutoff or cleanup failed; inspect the sandbox group and the agent pool for orphans."
         Query = $WorkerQuery
     }
 )

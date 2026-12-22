@@ -3,6 +3,8 @@ set -euo pipefail
 umask 077
 [[ $(id -u) == 0 && -f /root/azp-registered ]]
 # Atomic single-use guard; never run a second listener even on controller retry.
+# This protects against controller retries, not against hostile jobs: job code runs as azp, which owns
+# /opt/azp and the agent credentials, and could start its own listener. Use for trusted jobs only.
 mkdir /root/azp-listener-started
 cd /opt/azp
 # The sandbox egress proxy inspects TLS (trafficInspection=Full). OpenSSL-based tools (.NET, git,

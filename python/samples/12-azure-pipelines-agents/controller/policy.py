@@ -1,4 +1,29 @@
 """Pure reconciliation decisions. No cloud dependencies."""
+import time
+
+
+class LeaseClock:
+    """Local view of lease ownership that fails closed.
+
+    Validity is measured from *before* each acquire/renew request, on the monotonic clock, minus a
+    safety margin. A renewal that stalls or keeps failing therefore stops mutations before the
+    lease can expire remotely and be taken by another activity.
+    """
+    def __init__(self, started, duration=60, margin=15, now=time.monotonic):
+        self._now, self._valid_for = now, duration - margin
+        self._until = started + self._valid_for
+        self._lost = False
+
+    def renewed(self, started):
+        self._until = started + self._valid_for
+
+    def lose(self):
+        self._lost = True
+
+    def guard(self):
+        if self._lost or self._now() >= self._until:
+            raise RuntimeError('Controller lease lost')
+
 
 def is_pending(job):
     # Match the KEDA queue API's unfinished and not-yet-received semantics.
@@ -13,8 +38,13 @@ def completed(agent):
     return bool(agent and agent.get('lastCompletedRequest') and not busy(agent))
 
 
-def count_to_create(pending, available, existing, maximum):
-    return max(0, min(pending - available, maximum - existing))
+def available(agent, draining):
+    # A sandbox without a registration (failed bootstrap) cannot take a job, so it is not capacity.
+    return bool(agent) and not draining and not busy(agent) and not completed(agent)
+
+
+def count_to_create(pending, ready, existing, maximum):
+    return max(0, min(pending - ready, maximum - existing))
 
 
 def cleanup_reason(age, agent, idle_seconds, max_seconds, pending):

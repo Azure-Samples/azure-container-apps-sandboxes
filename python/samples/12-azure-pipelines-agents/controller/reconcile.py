@@ -3,6 +3,7 @@ All credentials are read in the activity, never supplied to Durable history.
 The pool and sandbox group must be dedicated to this controller.
 """
 import concurrent.futures
+import fnmatch
 import json
 import os
 import re
@@ -19,8 +20,17 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, Ht
 from azure.containerapps.sandbox import (SandboxGroupClient, endpoint_for_region,
     AutoSuspendPolicy, AutoDeletePolicy, LifecyclePolicy, EgressPolicy,
     EgressRule, EgressRuleMatch, EgressRuleAction)
+from azure.containerapps.sandbox.models import (CreateSandboxContent, IdentitySetting,
+    IdentitySettingLifecycle)
 from ado_auth import ado_auth_headers
-from policy import is_pending, busy, completed, count_to_create, cleanup_reason
+from policy import LeaseClock, available, busy, cleanup_reason, count_to_create, is_pending
+
+# Shorter than the 6-minute deadline in Functions.cs, so this process ends (and its lease expires)
+# even when the .NET parent is gone.
+PASS_DEADLINE_SECONDS = 330
+LEASE_SECONDS = 60
+EGRESS_DENIED_PROBE = 'example.com'
+EGRESS_ALLOWED_PROBE = 'dev.azure.com'
 
 
 def env(name):
@@ -48,6 +58,47 @@ def allowlist_egress_policy(hosts_csv):
         for i, h in enumerate(hosts, 1)])
 
 
+def wait_for_egress_enforcement(sandbox, hosts_csv, timeout=60, interval=1):
+    """Return only once the proxy denies an unlisted host and still serves a listed one.
+
+    Policy changes propagate asynchronously. A connection failure proves nothing, so only the
+    proxy's explicit 403 counts as a denial. Raises (fail closed) when that is never observed.
+    """
+    if any(fnmatch.fnmatch(EGRESS_DENIED_PROBE, h.strip()) for h in hosts_csv.split(',')):
+        raise ValueError(f'EGRESS_HOSTS must not allow {EGRESS_DENIED_PROBE}; it is the denied-host probe')
+
+    def status(host):
+        result = sandbox.exec("curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "
+                              f'https://{host} 2>/dev/null || true')
+        return (result.stdout or '').strip()
+
+    deadline = time.monotonic() + timeout
+    while True:
+        if status(EGRESS_DENIED_PROBE) == '403' and status(EGRESS_ALLOWED_PROBE) not in ('', '000', '403'):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Egress policy enforcement not confirmed')
+        time.sleep(interval)
+
+
+def identity_hidden(sandbox):
+    """True only when the service confirms that no group identity is served to the sandbox."""
+    settings = {str(s.identity).lower(): str(getattr(s.lifecycle, 'value', s.lifecycle)).lower()
+                for s in sandbox.identity_settings or []}
+    return settings.get('system') == 'none' and set(settings.values()) == {'none'}
+
+
+def start_deadline(seconds=PASS_DEADLINE_SECONDS):
+    """Hard-exit a hung pass. os._exit is deliberate: a blocked SDK call cannot be interrupted."""
+    def expire():
+        event('reconcile-error', errorType='DeadlineExceeded', status=None)
+        os._exit(1)
+    timer = threading.Timer(seconds, expire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 @contextmanager
 def controller_lock():
     # Lease is acquired per reconciliation, renewed while activities are in flight.
@@ -61,26 +112,31 @@ def controller_lock():
         blob.upload_blob(b'lock', overwrite=False)
     except ResourceExistsError:
         pass
+    started = time.monotonic()
     try:
-        lease = blob.acquire_lease(lease_duration=60)
+        lease = blob.acquire_lease(lease_duration=LEASE_SECONDS)
     except HttpResponseError as ex:
         if ex.status_code == 409:
             yield None
             return
         raise
-    stop, lost = threading.Event(), threading.Event()
+    clock, stop = LeaseClock(started, LEASE_SECONDS), threading.Event()
     def renew():
-        while not stop.wait(20):
-            try: lease.renew()
+        while not stop.wait(10):
+            attempt = time.monotonic()
+            try:
+                # Bounded and without SDK retries; the loop retries until the clock runs out.
+                lease.renew(connection_timeout=5, read_timeout=5, retry_total=0)
+                clock.renewed(attempt)
+            except HttpResponseError as ex:
+                if ex.status_code in (404, 409, 412):
+                    clock.lose(); return
             except Exception:
-                lost.set(); return
+                pass
     thread = threading.Thread(target=renew, daemon=True)
     thread.start()
-    def guard():
-        if lost.is_set():
-            raise RuntimeError('Controller lease lost')
     try:
-        yield guard
+        yield clock.guard
     finally:
         stop.set(); thread.join(timeout=5)
         try: lease.release()
@@ -144,14 +200,38 @@ class Controller:
         self.ado('PATCH',f'/agents/{agent["id"]}?api-version=7.1',json={'id':agent['id'],'enabled':False})
         event('agent-draining', agent=agent['name'])
 
+    def create_sandbox(self, name, placeholder):
+        # By default every sandbox can get tokens for the group's identity, which holds AcrPull for
+        # disk image import. lifecycle None keeps it out of the sandbox. begin_create_sandbox() has
+        # no parameter for this in 1.0.0b2/b3, so send the SDK's own model through its generated
+        # client. This is a private attribute: re-check it when changing the pinned SDK version.
+        body = CreateSandboxContent({
+            'sourcesRef': {'diskImage': {'id': env('SANDBOX_DISK_ID')}},
+            'resources': {'cpu': os.environ.get('SANDBOX_CPU','4000m'),
+                          'memory': os.environ.get('SANDBOX_MEMORY','8192Mi')},
+            'labels': {'controller':self.prefix,'agent':name,'created':str(int(time.time())),
+                       'role':'placeholder' if placeholder else 'worker'},
+            'identitySettings': [IdentitySetting(identity='system',
+                                                 lifecycle=IdentitySettingLifecycle.NONE)]})
+        return self.sbg._generated.sandboxes.create(body).id
+
+    def wait_running(self, sandbox_id, timeout=240, interval=3):
+        deadline = time.monotonic() + timeout
+        while True:
+            current = self.sbg.get_sandbox(sandbox_id)
+            state = str(getattr(current.state,'value',current.state)).lower()
+            if state == 'running': return current
+            if state in ('failed','deleting') or time.monotonic() >= deadline:
+                raise RuntimeError('Sandbox did not reach Running')
+            time.sleep(interval)
+
     def boot(self, name, placeholder=False):
         self.guard()
         # Unique names + ownership labels are our recovery journal; don't blindly retry creation.
-        sandbox = self.sbg.begin_create_sandbox(disk_id=env('SANDBOX_DISK_ID'),
-            cpu=os.environ.get('SANDBOX_CPU','4000m'), memory=os.environ.get('SANDBOX_MEMORY','8192Mi'),
-            labels={'controller':self.prefix,'agent':name,'created':str(int(time.time())),
-                    'role':'placeholder' if placeholder else 'worker'}).result()
+        sandbox = self.sbg.get_sandbox_client(self.create_sandbox(name, placeholder))
         try:
+            if not identity_hidden(self.wait_running(sandbox.sandbox_id)):
+                raise RuntimeError('Group identity is not confirmed hidden from the sandbox')
             self.guard()
             # Agent traffic alone is not a reliable activity signal for native auto-suspend.
             sandbox.set_lifecycle_policy(LifecyclePolicy(
@@ -160,8 +240,9 @@ class Controller:
             self.guard()
             mode = os.environ.get('EGRESS_MODE','allowlist')
             if mode == 'allowlist':
-                sandbox.set_egress_policy(allowlist_egress_policy(env('EGRESS_HOSTS')))
-                time.sleep(5)  # allow policy propagation before registration
+                hosts = env('EGRESS_HOSTS')
+                sandbox.set_egress_policy(allowlist_egress_policy(hosts))
+                wait_for_egress_enforcement(sandbox, hosts)
             elif mode != 'trusted-open':
                 raise ValueError('Invalid egress mode')
             self.guard()
@@ -193,16 +274,29 @@ class Controller:
             event('bootstrap-incomplete', agent=name, sandboxId=sandbox.sandbox_id)
             raise
 
+    def delete_expired(self, items, now):
+        """Emergency cutoff that needs no Azure DevOps call. Younger workers are left alone."""
+        for s in items:
+            if now-int(s.labels['created']) < self.hard: continue
+            try: self.delete_sandbox(s)
+            except HttpResponseError as ex:
+                event('sandbox-delete-failed', sandboxId=s.id, status=ex.status_code)
+
     def reconcile(self):
-        agents = self.agents()
+        agents_error = None
+        try: agents = self.agents()
+        except Exception as ex: agents_error = ex
         items = self.sandboxes()
         now = int(time.time())
-        # Recover the offline template automatically before enabling scale-from-zero.
+        # Actual inventory on every pass; the worker-lifetime alert is based on this event.
+        event('inventory', existing=len(items),
+              oldestAgeSeconds=max((now-int(s.labels['created']) for s in items), default=0))
+        if agents_error is not None:
+            event('agents-unavailable', errorType=type(agents_error).__name__)
+            self.delete_expired(items, now)
+            raise agents_error
         template_ready = self.placeholder in agents
         placeholders = [s for s in items if s.labels.get('role')=='placeholder']
-        if not template_ready and not placeholders and len(items)<self.max:
-            self.boot(self.placeholder, placeholder=True)
-            return
         queue_ok = template_ready
         pending = 0
         if template_ready:
@@ -246,10 +340,15 @@ class Controller:
                 age=now-int(name.split('-')[-2])
                 if a.get('enabled',True): self.disable(a)
                 elif not busy(a) or age>=self.hard: self.delete_agent(a)
-        available = sum(not draining and not busy(a) and not completed(a) for _,a,draining in workers)
+        ready = sum(available(a,draining) for _,a,draining in workers)
         # Count every existing sandbox, including those being deleted, against the hard limit.
-        target = count_to_create(pending,available,len(items),self.max) if queue_ok else 0
-        event('pool-state',pending=pending,existing=len(items),available=available,create=target)
+        target = count_to_create(pending,ready,len(items),self.max) if queue_ok else 0
+        event('pool-state',pending=pending,existing=len(items),available=ready,create=target)
+        # Recover the offline template after cleanup, so a failing boot cannot block retirement.
+        # Scale-from-zero stays off (queue_ok) until the template is registered again.
+        if not template_ready and not placeholders and len(items)<self.max:
+            self.boot(self.placeholder, placeholder=True)
+            return
         if target:
             with concurrent.futures.ThreadPoolExecutor(max_workers=target) as executor:
                 futures=[executor.submit(self.boot,f'{self.prefix}-{int(time.time())}-{uuid.uuid4().hex[:8]}') for _ in range(target)]
@@ -257,6 +356,7 @@ class Controller:
 
 
 def main():
+    start_deadline()
     with controller_lock() as guard:
         if guard is None:
             event('lease-busy'); return
