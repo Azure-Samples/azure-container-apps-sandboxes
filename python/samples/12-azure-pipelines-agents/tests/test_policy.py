@@ -41,6 +41,11 @@ class LeaseClockTests(unittest.TestCase):
         self.clock.renewed(30); self.t=74; self.clock.guard()
         self.t=75
         with self.assertRaises(RuntimeError): self.clock.guard()
+    def test_late_renewal_cannot_undo_a_failed_guard(self):
+        self.t=45
+        with self.assertRaises(RuntimeError): self.clock.guard()
+        self.clock.renewed(44)
+        with self.assertRaises(RuntimeError): self.clock.guard()
     def test_lost_lease_never_recovers(self):
         self.clock.lose(); self.clock.renewed(1)
         with self.assertRaises(RuntimeError): self.clock.guard()

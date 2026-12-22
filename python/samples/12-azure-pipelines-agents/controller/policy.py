@@ -1,4 +1,5 @@
 """Pure reconciliation decisions. No cloud dependencies."""
+import threading
 import time
 
 # A listener needs a few seconds to come online after provisioning. Until this sandbox age, an offline
@@ -15,21 +16,28 @@ class LeaseClock:
 
     Validity is measured from *before* each acquire/renew request, on the monotonic clock, minus a
     safety margin. A renewal that stalls or keeps failing therefore stops mutations before the
-    lease can expire remotely and be taken by another activity.
+    lease can expire remotely and be taken by another activity. Loss is final: once guard() has
+    failed, a renewal that completes late cannot make this pass an owner again.
     """
     def __init__(self, started, duration=60, margin=15, now=time.monotonic):
         self._now, self._valid_for = now, duration - margin
         self._until = started + self._valid_for
         self._lost = False
+        self._lock = threading.Lock()
 
     def renewed(self, started):
-        self._until = started + self._valid_for
+        with self._lock:
+            self._until = started + self._valid_for
 
     def lose(self):
         self._lost = True
 
     def guard(self):
-        if self._lost or self._now() >= self._until:
+        with self._lock:
+            if self._now() >= self._until:
+                self._lost = True
+            lost = self._lost
+        if lost:
             raise LeaseLost('Controller lease lost')
 
 

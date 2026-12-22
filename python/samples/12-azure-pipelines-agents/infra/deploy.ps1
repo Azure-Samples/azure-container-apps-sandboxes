@@ -44,7 +44,10 @@ function Invoke-Az {
 # Existence is decided from a successful list, never from a failed 'show': a sign-in, network or
 # service error aborts the script instead of looking like a missing resource.
 function Test-AzGroup {
-    return ("$(Invoke-Az group exists -n $RG)".Trim() -eq 'true')
+    # Explicit -o: with 'core.output=none' configured, a successful call would print nothing.
+    $exists = "$(Invoke-Az group exists -n $RG -o tsv)".Trim()
+    if ($exists -notin @('true', 'false')) { throw "Unexpected answer from 'az group exists': '$exists'" }
+    return ($exists -eq 'true')
 }
 
 function Test-AzResource($ResourceType, $ResourceName) {
