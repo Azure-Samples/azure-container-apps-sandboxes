@@ -36,6 +36,11 @@ ACA Sandboxes remove that trade-off:
   disk image, and the sandbox is deleted after that one job. No state
   carries over between jobs, and no sandbox is ever reused (87 jobs,
   87 workers in the measured run).
+- **SDK and per-sandbox management.** Each sandbox is managed
+  individually from code through the SDK. The controller sets its CPU and
+  memory, ownership labels, lifecycle policy and egress policy, starts
+  the agent over exec, and deletes that one sandbox when its job is done.
+  There are no VMs, scale sets or cluster to operate.
 
 The peak is bounded by `MAX_SANDBOXES` and by your Azure DevOps
 self-hosted parallel jobs: sandboxes add compute on demand, not
@@ -159,6 +164,29 @@ No Azure identity is attached to job sandboxes. The listener and job run
 as the non-root `azp` user without sudo. Azure DevOps authentication is
 independent of Azure: the Azure DevOps organization can be in a
 different Entra tenant from the Azure subscription.
+
+## Tech spec
+
+| Part | Technology | Why |
+| --- | --- | --- |
+| Control loop | Durable Functions, .NET 10 isolated | A timer restarts the singleton orchestration if it ever stops. Durable timers and `ContinueAsNew` keep the loop running across restarts without growing history. The activity stops a hung pass after 6 minutes. |
+| Reconciler | Python 3.13 | The sandbox SDK ships for Python, with no .NET package on NuGet at the time of writing. It covers everything needed here: create, policies, exec streams and delete. |
+| Scheduling rules | `policy.py`, no cloud dependencies | Scaling and retirement decisions are unit tested offline. |
+| Worker | Official Linux Azure Pipelines agent, version and SHA-256 pinned | Existing pipelines run unchanged. |
+| State | Azure Storage | Durable state, plus a blob lease so only one pass runs at a time. |
+| Secrets and identity | Key Vault, managed identity | The controller uses its managed identity for sandboxes; job sandboxes get no Azure identity. |
+
+**Why two languages?** The intent was to write the whole sample in .NET,
+but there is no .NET sandbox SDK package yet. So the control loop is
+.NET, and the reconciler, which needs the sandbox SDK, is Python. .NET
+decides *when* a pass runs; Python decides *what* it does. The boundary
+is one child process: exit code and sanitized JSON events out, no
+credentials in Durable history. The cost is a second runtime in the
+controller image.
+
+**Planned:** once the .NET sandbox SDK is available, this sample is
+planned to be provided fully in .NET. The reconciler moves into the
+existing `ReconcilePool` activity; the architecture stays the same.
 
 ## What's in the box
 
