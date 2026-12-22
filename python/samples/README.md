@@ -17,3 +17,4 @@ on those topics.
 | 08 | [sandbox-agents](08-sandbox-agents) | Wire agent frameworks (OpenAI Agents SDK, LangChain, Anthropic) to a sandbox as their tool-execution environment | ✅ ready |
 | 09 | [mcp-hosting](09-mcp-hosting) | Host **Model Context Protocol (MCP)** servers in sandboxes (`excalidraw-anonymous`, `dab-sql-devtunnel`) for AI clients to connect over HTTPS | ✅ ready |
 | 10 | [connectors-email-triage](10-connectors-email-triage) | **Connector Namespaces + Sandbox**: Outlook `When a new email arrives` trigger → ACA receiver → per-email sandbox → GitHub Copilot CLI → Teams MCP (Work IQ) posts a triage card. End-to-end `azd up`. | ✅ ready |
+| 12 | [azure-pipelines-agents](12-azure-pipelines-agents) | Self-hosted **Azure Pipelines** agent pool: a Durable Functions controller boots one fresh sandbox per queued job, runs the native agent with `run.sh --once`, then deletes it. Scales from zero to a hard cap. | ✅ ready |

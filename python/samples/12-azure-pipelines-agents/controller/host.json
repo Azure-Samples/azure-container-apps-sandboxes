@@ -1,0 +1,13 @@
+{
+  "version": "2.0",
+  "functionTimeout": "00:08:00",
+  "extensions": {
+    "durableTask": {
+      "hubName": "AcaAdoAgentsV1",
+      "maxConcurrentActivityFunctions": 1,
+      "maxConcurrentOrchestratorFunctions": 2,
+      "tracing": { "traceInputsAndOutputs": false }
+    }
+  },
+  "logging": { "logLevel": { "default": "Information", "Host.Results": "Warning" } }
+}

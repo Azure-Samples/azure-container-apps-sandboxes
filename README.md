@@ -67,6 +67,7 @@ Each scenario includes a README with architecture notes, prerequisites, and step
 | 09 | mcp-hosting | Host MCP servers in a sandbox | [Python](python/samples/09-mcp-hosting) | - |
 | 10 | connectors-email-triage | Outlook trigger → sandbox → Copilot CLI → Teams triage card | [Python](python/samples/10-connectors-email-triage) | - |
 | 11 | connectors-document-automation | SharePoint trigger → sandbox → document extraction → results uploaded | [Python](python/samples/11-connectors-document-automation) | - |
+| 12 | azure-pipelines-agents | Azure DevOps agent pool: one fresh sandbox per pipeline job, scaled from zero | [Python](python/samples/12-azure-pipelines-agents) | - |
 
 ## More resources
 
