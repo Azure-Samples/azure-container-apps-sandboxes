@@ -276,7 +276,10 @@ Run the commands from this sample's directory.
    - An image tag that already exists in ACR is not rebuilt. Set
      `$env:TAG = "v3"` (and so on) to publish a new build.
    - Role assignments are created only when missing.
-   - App settings are merged, so `SANDBOX_DISK_ID` survives.
+   - App settings are merged, so `SANDBOX_DISK_ID` survives. Existing
+     values of `EGRESS_HOSTS`, `EGRESS_MODE`, `IDLE_SECONDS`,
+     `MAX_LIFETIME_SECONDS`, `SANDBOX_CPU` and `SANDBOX_MEMORY` are kept
+     too, unless you set an environment variable with the same name.
    - A **running** controller is not touched unless
      `$env:ALLOW_CONTROLLER_STOP = "1"` is set, after draining live jobs.
 
@@ -395,6 +398,12 @@ rollback.
 
 The controller image is updated the same way: run `deploy.ps1` with a
 new `$env:TAG` and `$env:ALLOW_CONTROLLER_STOP = "1"` after draining.
+The script leaves the controller stopped, so start it again afterwards,
+or queued jobs get no workers:
+
+```powershell
+az functionapp start -g $env:RG -n "func-acaado-$($env:SUFFIX)"
+```
 
 ## Monitoring and alerts
 
@@ -405,7 +414,10 @@ Insights `traces`: `inventory`, `pool-state`, `agent-provisioned`,
 `agent-removed`, `agents-unavailable`, `queue-unavailable`,
 `bootstrap-incomplete`, `lease-busy`, `reconcile-error`. Successful passes are logged
 as `Pool reconciliation: ...` and failed passes as
-`Reconciliation failed: ...`.
+`Reconciliation failed: ...`. Failure events carry the error type and,
+when there is one, the HTTP status. A missing setting or an unresolved
+Key Vault reference is reported as `ConfigError` with the setting's
+name, never its value.
 
 `infra/alerts.ps1` creates an action group (email) and three log alert
 rules on the Function App's Application Insights. Enable Application

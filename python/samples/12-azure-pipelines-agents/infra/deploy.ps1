@@ -292,11 +292,27 @@ try {
         "ADO_ORG_URL=$OrgUrl", "ADO_POOL_ID=$PoolId", "ADO_POOL_NAME=$PoolName",
         "CONTROLLER_PREFIX=$Prefix", "AZURE_SUBSCRIPTION_ID=$Sub", "SANDBOX_RESOURCE_GROUP=$RG",
         "SANDBOX_GROUP=$SBG", "SANDBOX_REGION=$Location", "MAX_SANDBOXES=$MaxSandboxes",
-        'IDLE_SECONDS=300', 'MAX_LIFETIME_SECONDS=4500', 'SANDBOX_CPU=4000m', 'SANDBOX_MEMORY=8192Mi',
-        'EGRESS_MODE=allowlist',
-        'EGRESS_HOSTS=dev.azure.com,*.dev.azure.com,*.visualstudio.com,*.vsassets.io,*.vsblob.visualstudio.com,*.blob.core.windows.net,*.vstmrblob.vsassets.io,*.nuget.org,nuget.org,*.npmjs.org,npmjs.org,nodejs.org,*.nodejs.org,dot.net,*.dot.net,*.microsoft.com,*.visualstudio.microsoft.com,*.azureedge.net,builds.dotnet.microsoft.com',
         "AZP_REGISTRATION_PAT=@Microsoft.KeyVault(SecretUri=https://${KV}.vault.azure.net/secrets/ado-agent-registration-pat/)"
     )
+    # Tunables: an environment variable wins, then the value already on the app, then this default.
+    $Tunables = [ordered]@{
+        IDLE_SECONDS         = '300'
+        MAX_LIFETIME_SECONDS = '4500'
+        SANDBOX_CPU          = '4000m'
+        SANDBOX_MEMORY       = '8192Mi'
+        EGRESS_MODE          = 'allowlist'
+        EGRESS_HOSTS         = 'dev.azure.com,*.dev.azure.com,*.visualstudio.com,*.vsassets.io,*.vsblob.visualstudio.com,*.blob.core.windows.net,*.vstmrblob.vsassets.io,*.nuget.org,nuget.org,*.npmjs.org,npmjs.org,nodejs.org,*.nodejs.org,dot.net,*.dot.net,*.microsoft.com,*.visualstudio.microsoft.com,*.azureedge.net,builds.dotnet.microsoft.com'
+    }
+    foreach ($Name in $Tunables.Keys) {
+        $Override = Get-Setting $Name $null
+        if ($Override) {
+            $Settings += "$Name=$Override"
+        } elseif ($PresentNames -contains $Name) {
+            Write-Host "Keeping existing app setting $Name (set `$env:$Name to change it)."
+        } else {
+            $Settings += "$Name=$($Tunables[$Name])"
+        }
+    }
     # 'appsettings set' merges: settings not listed here (e.g. SANDBOX_DISK_ID) are kept.
     Invoke-Az functionapp config appsettings set -g $RG -n $App --settings @Settings -o none
     Invoke-Az functionapp stop -g $RG -n $App -o none

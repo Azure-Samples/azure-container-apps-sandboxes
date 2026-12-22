@@ -223,6 +223,26 @@ class EgressEnforcementTests(unittest.TestCase):
 
 
 @unittest.skipUnless(SDK_INSTALLED, 'azure-containerapps-sandbox not installed')
+class ErrorFieldsTests(unittest.TestCase):
+    def test_status_from_sdk_and_requests_errors(self):
+        self.assertEqual(reconcile.error_fields(NS(status_code=409))['status'], 409)
+        response = reconcile.requests.Response()
+        response.status_code = 403
+        ex = reconcile.requests.HTTPError('secret body', response=response)
+        self.assertEqual(reconcile.error_fields(ex), {'errorType': 'HTTPError', 'status': 403})
+        self.assertIsNone(reconcile.error_fields(OSError())['status'])
+
+    def test_configuration_errors_name_the_setting_but_not_its_value(self):
+        cases = {'': 'X', '@Microsoft.KeyVault(SecretUri=https://kv/secrets/s)': 'X', 'sensitive': 'X'}
+        for value, setting in cases.items():
+            with patch.dict(os.environ, {'X': value}), self.assertRaises(reconcile.ConfigError) as caught:
+                reconcile.int_env('X')
+            self.assertEqual(reconcile.error_fields(caught.exception),
+                             {'errorType': 'ConfigError', 'status': None, 'setting': setting})
+            if value: self.assertNotIn(value, str(caught.exception))
+
+
+@unittest.skipUnless(SDK_INSTALLED, 'azure-containerapps-sandbox not installed')
 class DeadlineTests(unittest.TestCase):
     def test_hung_pass_exits(self):
         with patch.object(reconcile.os, '_exit') as leave, patch.object(reconcile, 'event'):

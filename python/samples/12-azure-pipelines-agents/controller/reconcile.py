@@ -33,11 +33,34 @@ EGRESS_DENIED_PROBE = 'example.com'
 EGRESS_ALLOWED_PROBE = 'dev.azure.com'
 
 
+class ConfigError(ValueError):
+    """Invalid or missing setting. Carries only the setting's name, never its value."""
+    def __init__(self, setting):
+        super().__init__(f'Missing or invalid setting: {setting}')
+        self.setting = setting
+
+
 def env(name):
     value = os.environ.get(name, '')
     if not value or value.startswith('@Microsoft.KeyVault('):
-        raise ValueError(f'Missing configuration: {name}')
+        raise ConfigError(name)
     return value
+
+
+def int_env(name, default=None):
+    try: return int(env(name) if default is None else os.environ.get(name, default))
+    except ConfigError: raise
+    except ValueError: raise ConfigError(name) from None
+
+
+def error_fields(ex):
+    """Sanitized description of an exception: type, HTTP status and setting name; never its message."""
+    status = getattr(ex, 'status_code', None)
+    if status is None:  # requests keeps the status on the response
+        status = getattr(getattr(ex, 'response', None), 'status_code', None)
+    fields = {'errorType': type(ex).__name__, 'status': status}
+    if isinstance(ex, ConfigError): fields['setting'] = ex.setting
+    return fields
 
 
 def event(kind, **fields):
@@ -52,7 +75,7 @@ def allowlist_egress_policy(hosts_csv):
     """
     hosts = list(dict.fromkeys(h.strip() for h in hosts_csv.split(',') if h.strip()))
     if not hosts:
-        raise ValueError('EGRESS_HOSTS is empty')
+        raise ConfigError('EGRESS_HOSTS')
     return EgressPolicy(default_action='Deny', traffic_inspection='Full', rules=[
         EgressRule(name=f'allow-{i}', match=EgressRuleMatch(host=h), action=EgressRuleAction(type='Allow'))
         for i, h in enumerate(hosts, 1)])
@@ -67,7 +90,7 @@ def wait_for_egress_enforcement(sandbox, hosts_csv, timeout=60, interval=1):
     when enforcement is never confirmed.
     """
     if any(fnmatch.fnmatch(EGRESS_DENIED_PROBE, h.strip()) for h in hosts_csv.split(',')):
-        raise ValueError(f'EGRESS_HOSTS must not allow {EGRESS_DENIED_PROBE}; it is the denied-host probe')
+        raise ConfigError('EGRESS_HOSTS')  # must not allow the denied-host probe
 
     def status(host):
         result = sandbox.exec("curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "
@@ -178,16 +201,18 @@ class Controller:
         self.guard = guard
         self.org = env('ADO_ORG_URL').rstrip('/')
         if not re.fullmatch(r'https://dev\.azure\.com/[A-Za-z0-9_.-]+', self.org):
-            raise ValueError('Invalid organization URL')
+            raise ConfigError('ADO_ORG_URL')
         self.pool = env('ADO_POOL_NAME')
-        self.poolid = int(env('ADO_POOL_ID'))
+        self.poolid = int_env('ADO_POOL_ID')
         self.prefix = env('CONTROLLER_PREFIX')
         if not re.fullmatch(r'[a-z0-9-]{3,30}', self.prefix):
-            raise ValueError('Invalid controller prefix')
+            raise ConfigError('CONTROLLER_PREFIX')
+        if os.environ.get('ADO_AUTH_MODE','pat') not in ('pat','managed-identity'):
+            raise ConfigError('ADO_AUTH_MODE')
         self.placeholder = self.prefix + '-placeholder'
-        self.max = int(os.environ.get('MAX_SANDBOXES','3'))
-        self.idle = int(os.environ.get('IDLE_SECONDS','300'))
-        self.hard = int(os.environ.get('MAX_LIFETIME_SECONDS','4500'))
+        self.max = int_env('MAX_SANDBOXES','3')
+        self.idle = int_env('IDLE_SECONDS','300')
+        self.hard = int_env('MAX_LIFETIME_SECONDS','4500')
         self.cred = DefaultAzureCredential()
         self.sbg = SandboxGroupClient(endpoint_for_region(env('SANDBOX_REGION')), self.cred,
             subscription_id=env('AZURE_SUBSCRIPTION_ID'), resource_group=env('SANDBOX_RESOURCE_GROUP'),
@@ -275,7 +300,7 @@ class Controller:
                 sandbox.set_egress_policy(allowlist_egress_policy(hosts))
                 wait_for_egress_enforcement(sandbox, hosts)
             elif mode != 'trusted-open':
-                raise ValueError('Invalid egress mode')
+                raise ConfigError('EGRESS_MODE')
             self.guard()
             pat = env('AZP_REGISTRATION_PAT')
             if any('\n' in v or '\r' in v for v in (self.org,self.pool,name,pat)):
@@ -313,10 +338,10 @@ class Controller:
                 # without the lease; it only touches the sandbox this call created.
                 try: sandbox.delete()
                 except AzureError as failed:
-                    event('sandbox-delete-failed', sandboxId=sandbox.sandbox_id, status=getattr(failed,'status_code',None))
+                    event('sandbox-delete-failed', sandboxId=sandbox.sandbox_id, **error_fields(failed))
             # A request may have succeeded remotely before failing locally; the next reconciliation
             # observes the sandbox and registration. Never launch a listener twice.
-            event('bootstrap-incomplete', agent=name, sandboxId=sandbox.sandbox_id, errorType=type(ex).__name__)
+            event('bootstrap-incomplete', agent=name, sandboxId=sandbox.sandbox_id, **error_fields(ex))
             raise
 
     def owns_lease(self):
@@ -332,8 +357,7 @@ class Controller:
         try: action(item)
         except (AzureError, requests.RequestException) as ex:
             self.cleanup_failures += 1
-            event('cleanup-failed', action=action.__name__, errorType=type(ex).__name__,
-                  status=getattr(ex,'status_code',None))
+            event('cleanup-failed', action=action.__name__, **error_fields(ex))
             return False
         return True
 
@@ -354,7 +378,7 @@ class Controller:
         event('inventory', existing=len(items),
               oldestAgeSeconds=max((now-int(s.labels['created']) for s in items), default=0))
         if agents_error is not None:
-            event('agents-unavailable', errorType=type(agents_error).__name__)
+            event('agents-unavailable', **error_fields(agents_error))
             self.delete_expired(items, now)
             raise agents_error
         template_ready = self.placeholder in agents
@@ -366,7 +390,7 @@ class Controller:
                 pending = sum(is_pending(j) for j in self.jobs())
             except Exception as ex:
                 queue_ok = False
-                event('queue-unavailable', errorType=type(ex).__name__)
+                event('queue-unavailable', **error_fields(ex))
         # Continue cleanup even if the queue API is unavailable or the placeholder is missing.
         workers = []
         names = {s.labels['agent'] for s in items}
@@ -434,5 +458,5 @@ if __name__=='__main__':
     try: main()
     except Exception as ex:
         # Never emit response bodies, URLs with credentials, guest output or raw exceptions.
-        event('reconcile-error', errorType=type(ex).__name__, status=getattr(ex,'status_code',None))
+        event('reconcile-error', **error_fields(ex))
         sys.exit(1)
